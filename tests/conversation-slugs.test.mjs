@@ -182,22 +182,19 @@ describe('renames (title tracking) and existing folders', () => {
     expect(ensureContact(st, WA, B, { pushedName: TITLE }).renamedTo).toBe(`${TITLE}-bbb222`);
   });
 
-  // om: legacy folders keep their stamp (src/conversations-state.mjs, em 2026-12-01)
-  it.skip('a legacy -yymmddhhmm folder converges on its next message', () => {
+  it('a legacy -yymmddhhmm folder converges on its next message', () => {
     const r = ensureContact(stateOf({ [A]: legacy(`${TITLE}-2609201419`, TITLE) }), WA, A, { pushedName: TITLE });
     expect([r.renamedFrom, r.renamedTo]).toEqual([`${TITLE}-2609201419`, TITLE]);
   });
 
-  // om: legacy folders keep their stamp (src/conversations-state.mjs, em 2026-12-01)
-  it.skip('…even when that sighting carries no title (the stored one names it)', () => {
+  it('…even when that sighting carries no title (the stored one names it)', () => {
     const r = ensureContact(stateOf({ [A]: legacy(`${TITLE}-2609201419`, TITLE) }), WA, A, {});
     expect(r.renamedTo).toBe(TITLE);
     const nameless = ensureContact(stateOf({ [A]: legacy('contact-2606101622', '') }), WA, A, {});
     expect(nameless.renamedTo).toBe('contact');
   });
 
-  // om: legacy folders keep their stamp (src/conversations-state.mjs, em 2026-12-01)
-  it.skip('a legacy holder keeps its title from a newcomer until it converges', () => {
+  it('a legacy holder keeps its title from a newcomer until it converges', () => {
     const st = stateOf({ [A]: legacy(`${TITLE}-2609201419`, TITLE) });
     const b = ensureContact(st, WA, B, { pushedName: TITLE });
     expect(b.slug).toBe(`${TITLE}-bbb222`);
@@ -251,8 +248,7 @@ describe('contacts.resolve moves the folder through the one rename path', () => 
     return forkContact(st, WA, B, A, { pushedName: 'rental', transcript: 'rental' });
   };
 
-  // om: legacy folders keep their stamp (src/conversations-state.mjs, em 2026-12-01)
-  it.skip('a legacy folder converges: one move, its rooms.yaml row, the thread and the fork come along', async () => {
+  it('a legacy folder converges: one move, its rooms.yaml row, the thread and the fork come along', async () => {
     const h = harness(seeded());
     expect(await h.contacts.resolve(WA, A, { chatName: TITLE })).toBe(TITLE);
     expect(h.moves).toHaveLength(1);
@@ -261,8 +257,7 @@ describe('contacts.resolve moves the folder through the one rename path', () => 
     expect(h.get().contacts[WA][B].slug).toBe(TITLE);
   });
 
-  // om: legacy folders keep their stamp (src/conversations-state.mjs, em 2026-12-01)
-  it.skip('EBUSY keeps the old folder and row for the chat and its fork; the next sighting retries', async () => {
+  it('EBUSY keeps the old folder and row for the chat and its fork; the next sighting retries', async () => {
     const h = harness(seeded());
     h.busy = true;
     expect(await h.contacts.resolve(WA, A, { chatName: TITLE })).toBe(OLD);

@@ -1205,6 +1205,7 @@ export const CONTACT_BOOKKEEPING_KEYS = new Set([
   'slug', 'pushedName', 'firstSeenAt', 'aliasOf', 'jids', 'agents',
   'conversation_path', 'home_dir',
   'closed',   // closed_chats' marker (src/spine/closed-chats.mjs)
+  'legacy_folder',   // om: a -yymmddhhmm folder that never moves (ensureContact; An, SI Admin #104040)
 ]);
 
 const _obj = (v) => (v && typeof v === 'object' && !Array.isArray(v)) ? v : null;
@@ -1742,13 +1743,12 @@ export function ensureContact(state, surface, jid, ctx = {}) {
     const cap = _capOf(surface);
     const title = sanitizeSlug(ctx.pushedName, cap) || sanitizeSlug(cur.pushedName, cap) || String(cur.slug ?? '').replace(LEGACY_SUFFIX, '');
     let refused = null;
-    // om (em, 2026-12-01, SI Admin #103977): a legacy -yymmddhhmm folder KEEPS its stamp while the chat's title is
-    // the same one it was minted from. Dropping the stamp on the first sighting moved folders that the node's own
-    // tasks, scripts and agent memories name by path (8 folders on the first boot). A real title change, and a
-    // placeholder slug learning its name, still rename as upstream does.
-    const legacyBase = LEGACY_SUFFIX.test(String(cur.slug ?? '')) && !isPlaceholderSlug(cur.slug) ? String(cur.slug).replace(LEGACY_SUFFIX, '') : null;
-    const keepsLegacyStamp = !!legacyBase && !!title && (legacyBase === title || legacyBase === sanitizeSlug(title, cap - 11));
-    if (!viaAlias && !fixed && !isForkEntry(cur) && title && !keepsLegacyStamp) {
+    // om (An, SI Admin #104038 / #104040, 2026-12-01): an entry marked `legacy_folder: true` in conversations.yaml
+    // never moves: its -yymmddhhmm folder keeps its name whatever the title does. The node's tasks, scripts and the
+    // beings' Claude memories name those folders by path; dropping the stamp on the first sighting moved 8 of them.
+    // New chats are created without a stamp, and an unmarked folder follows its title as upstream does.
+    const keepsFolder = cur.legacy_folder === true;
+    if (!viaAlias && !fixed && !isForkEntry(cur) && title && !keepsFolder) {
       // ctx.uniqueTitle (an http chatbox's unique_title): a rename onto another chat's folder keeps the current one.
       // A folder that is already this title's suffixed form (made without the flag) is this chat's own: no refusal.
       const wanted = _slugFor(state, surface, resolved.primaryJid, title);

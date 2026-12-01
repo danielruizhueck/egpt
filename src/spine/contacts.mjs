@@ -13,6 +13,7 @@ import { slugDir, ensureContact, renameLogLine, mutateState, aliasTargetOf, alia
 import { Room } from '../room-core.mjs';
 import { renameRoomRow } from '../rooms-file.mjs';
 import { shortChatId } from '../bridges/chat-id.mjs';
+import { moveClaudeProject } from '../claude-projects.mjs';
 import { rename as fsRename, appendFile as fsAppendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -23,6 +24,8 @@ export function createContacts({ loadState, writeState, io = {}, onLog = () => {
   const rename = io.rename ?? fsRename;
   const appendFile = io.appendFile ?? fsAppendFile;
   const renameRow = io.renameRoomRow ?? renameRoomRow;
+  // The beings' Claude memory follows a moved folder (om, An #104040). An in-memory io (tests) gets none unless it asks.
+  const moveMemory = io.moveClaudeProject ?? (io.rename ? null : moveClaudeProject);
   // A chat that moved to a new id (boot moveChat): its old id resolves to where it went. In memory
   // (moves are rare): a restart forgets it, and the limb re-learns it from the next refused send.
   const movedTo = new Map();
@@ -89,6 +92,10 @@ export function createContacts({ loadState, writeState, io = {}, onLog = () => {
             // stay in-memory-testable (operator: renames logged in the conv folder).
             try { await appendFile(join(newDir, 'renames.log'), renameLogLine(ens.renamedFrom, ens.renamedTo, 'name changed'), 'utf8'); }
             catch (e) { onLog(`renames.log "${ens.renamedTo}": ${e?.message ?? e}`); }
+            if (moveMemory) {
+              try { const said = await moveMemory(slugDir(surface, ens.renamedFrom), newDir); if (said) onLog(`claude memory of "${ens.renamedTo}": ${said}`); }
+              catch (e) { onLog(`claude memory of "${ens.renamedTo}" not moved: ${e?.message ?? e}`); }
+            }
           } else if (failed.code !== 'ENOENT') {   // ENOENT = no folder yet → adopt the new name
             // Folder didn't move → entry and its forks stay on it (slug + path); a later sighting retries.
             onLog(`re-slug rename "${ens.renamedFrom}"→"${ens.renamedTo}" failed, kept old folder: ${failed.message ?? failed}`);
