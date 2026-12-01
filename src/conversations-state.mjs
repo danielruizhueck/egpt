@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import * as YAML from 'yaml';
-import { sanitizeSlug, sanitizeName } from './sanitize.mjs';
+import { sanitizeSlug, sanitizeName, SLUG_MAX } from './sanitize.mjs';
 import { parseFrontMatter, renderFrontMatter, stripFrontMatter } from './transcript-meta.mjs';
 import { Room } from './room-core.mjs';
 import { mergeRoomBeings, persistRoomBeings, mergeAgentBeings, persistAgentBeings, roomsPathBeside, agentsPathBeside } from './rooms-file.mjs';
@@ -1058,6 +1058,8 @@ function _firstSeenMs(jid, entry, firstSeenOf) {
 // `base`, or when another chat holds it, `base-<tail of the chat id>`: 6 letters/digits, more while
 // taken. The tail, not the head: every Telegram supergroup id starts `tg:-100`. A server part
 // (`!room:beeper.com`, `n@s.whatsapp.net`) is the same for every chat, so it is left out.
+// A slug's cap: the historic 80, except an http conversation's, named by the chatbox's chat_title (up to SLUG_MAX).
+const _capOf = (surface) => (surface === 'http' ? SLUG_MAX : 80);
 function _slugFor(state, surface, jid, base) {
   if (!_slugHeld(state, surface, base, jid)) return base;
   const own = String(jid).startsWith('!') ? String(jid).slice(1).split(':')[0] : String(jid).split('@')[0];
@@ -1065,7 +1067,7 @@ function _slugFor(state, surface, jid, base) {
   let slug = base;
   for (let n = Math.min(6, id.length); n <= Math.min(id.length, 20); n++) {
     const tag = id.slice(-n);
-    slug = `${sanitizeSlug(base, 79 - tag.length)}-${tag}`;
+    slug = `${sanitizeSlug(base, _capOf(surface) - 1 - tag.length)}-${tag}`;
     if (!_slugHeld(state, surface, slug, jid)) break;
   }
   return slug;
@@ -1255,6 +1257,10 @@ export function getBeing(state, surface, jid, being) {
     // re-fed a fixture thread nobody had asked to refresh. Only an EXPLICIT null is a
     // deliberate arming, and only the refresh command writes one.
     identityRefreshArmed: !!b && Object.hasOwn(b, 'identityInjectedAt') && b.identityInjectedAt == null,
+    // The hash of the identity feed this being's RUNNING thread last received (brainpool.mjs: stamped
+    // beside identityInjectedAt after the turn that carried the feed succeeded; a resumed thread is
+    // re-fed when it differs from the hash of the feed now). null = unrecorded -> never re-fed on it.
+    identityFeedHash: b?.identityFeedHash ?? null,
     // THE WELCOME armed ALONGSIDE a COMPACTION re-feed (operator 2026-10-04): the resolved welcome
     // text the compaction service handed to brainpool's armIdentityRefresh, stored on this block
     // beside the null identityInjectedAt. A string → brainpool's wrapFresh appends it after the
@@ -1405,6 +1411,82 @@ export function residentsOf(entry) {
     if (k !== 'agents' && _isLegacyBeingBlock(v)) out.add(k);
   }
   return [...out];
+}
+
+// Resolve a target chat for `/agents=<slug> …`/`/status <fragment>` (so the operator can name
+// a remote chat from the Self DM — was /e auto <mode> <target>'s resolver before /e's whole
+// family retired 2026-08-15; /agents' `=<slug>` binding reuses this SAME function verbatim).
+// A verbatim @jid / room-id is used as-is;
+// otherwise a fuzzy slug/name fragment is matched against contacts. The command's
+// OWN surface is searched first (unchanged behavior on a hit there — same-surface
+// always wins, even when other surfaces also match); only when the own surface has
+// ZERO hits does this fall through to every OTHER known surface (operator 2026-07-05:
+// naming a telegram chat from the whatsapp Self DM used to report "no chat matches" —
+// resolveTarget never looked past its own surface). The returned object always
+// carries the MATCHED `surface`, which may differ from the `surface` param, so
+// callers act on the right conversation instead of assuming their own ev.surface.
+// Conv-state only: the chat you'd set a mode for is one E has already seen, so it
+// is a contact.
+// Case- and accent-blind ("jose" finds "José"). A topic (`<chat>/<thread>`) is also reachable as "Group/topic",
+// only when the term has a "/", so a bare group name never also matches every topic in it.
+const plain = (s) => String(s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+// `skip`: surfaces never searched (/msg and a heartbeat's `to:` skip the chatbox visitors' and the beings' own).
+function fuzzyHits(state, surface, term, { skip = [] } = {}) {
+  if (skip.includes(surface)) return [];
+  const bucket = state?.contacts?.[surface] ?? {};
+  const needle = plain(term);
+  const hits = [];
+  for (const [jid, entry] of Object.entries(bucket)) {
+    if (!entry || entry.aliasOf || !entry.slug) continue;
+    const name = String(entry.pushedName ?? entry.slug);
+    const parent = needle.includes('/') ? bucket[jid.replace(/\/[^/]+$/, '')] : null;
+    const full = parent && parent !== entry && parent.slug ? `${parent.pushedName ?? parent.slug}/${name}` : '';
+    const fields = [name, entry.slug, full];
+    if (fields.some((s) => plain(s).includes(needle))) hits.push({ jid, name, exact: fields.some((s) => s && plain(s) === needle) });
+  }
+  return hits;
+}
+// Exactly one exact hit wins over partial ones; several exact stay ambiguous; none exact keeps all hits. Drops the `exact` flag.
+const narrowExact = (hits) => {
+  const exact = hits.filter((h) => h.exact);
+  return (exact.length === 1 ? exact : hits).map(({ exact: _e, ...h }) => h);
+};
+
+export function resolveTarget(state, term, surface, { skip = [] } = {}) {
+  if (/[@!]|:beeper/.test(term)) {
+    // A verbatim jid must still be a chat E has seen — else patchContact silently
+    // no-ops (returns state unchanged) and we'd report a false "✅" for a typo'd or
+    // never-seen id. Resolve it through getContact so a bad id fails loudly here.
+    // Own surface first, then every other known surface in turn — first found wins
+    // (jids are surface-namespaced, so a cross-surface collision isn't a practical
+    // concern; no ambiguity handling needed here).
+    const c = skip.includes(surface) ? null : getContact(state, surface, term);
+    if (c) return { jid: c.jid, name: c.slug, surface };
+    for (const s of Object.keys(state?.contacts ?? {})) {
+      if (s === surface || skip.includes(s)) continue;
+      const oc = getContact(state, s, term);
+      if (oc) return { jid: oc.jid, name: oc.slug, surface: s };
+    }
+    return { error: `no chat matches "${term}" — E hasn't seen that chat id` };
+  }
+  const ownHits = narrowExact(fuzzyHits(state, surface, term, { skip }));
+  if (ownHits.length === 1) return { ...ownHits[0], surface };
+  if (ownHits.length > 1) return { error: `"${term}" matches ${ownHits.length}: ${ownHits.slice(0, 6).map((h) => h.name).join(', ')} — be more specific` };
+  const rawCross = [];
+  for (const s of Object.keys(state?.contacts ?? {})) {
+    if (s === surface) continue;
+    for (const h of fuzzyHits(state, s, term, { skip })) rawCross.push({ ...h, surface: s });
+  }
+  const crossHits = narrowExact(rawCross);
+  if (!crossHits.length) return { error: `no chat matches "${term}" — try the exact name or its @jid` };
+  if (crossHits.length > 1) return { error: `"${term}" matches ${crossHits.length}: ${crossHits.slice(0, 6).map((h) => `${h.name} (${h.surface})`).join(', ')} — be more specific` };
+  return crossHits[0];
+}
+// Surfaces /msg and a heartbeat's `to:` never post into: chatbox visitors; a being's own conversation.
+export const MSG_SKIP_SURFACES = ['http', 'agent'];
+// Does `being` already answer in this conversation entry (a resident)? The gate /msg and a being's heartbeat `to:` share.
+export function answersIn(entry, being) {
+  return !!being && residentsOf(entry).some((b) => b.toLowerCase() === String(being).toLowerCase());
 }
 
 // Top-N primary contacts across surfaces, newest first — was the `/e` / `/egpt` re-point
@@ -1578,8 +1660,6 @@ export function fixedSlugFor(surface, jid) {
   // to. It also gives chatIdForEntity (boot.mjs) the reverse lookup for free: that function
   // already resolves any fixed-slug surface generically through this one.
   if (surface === 'room' || surface === 'agent') return sanitizeName(jid) || null;
-  // A chatbox session `http:<client>-<sid>` lives in conversations/http/<client>-<sid>/ (limbs.http).
-  if (surface === 'http') return /^http:./.test(String(jid)) ? sanitizeName(String(jid).slice(5)) : null;
   return (surface === 'shell' && jid === 'main') ? LOBBY_SLUG : null;
 }
 
@@ -1659,9 +1739,16 @@ export function ensureContact(state, surface, jid, ctx = {}) {
     // The on-disk folder is moved by the caller (contacts.resolve), which also writes
     // a renames.log entry into the folder.
     let renamedFrom = null, renamedTo = null;
-    const title = sanitizeSlug(ctx.pushedName) || sanitizeSlug(cur.pushedName) || String(cur.slug ?? '').replace(LEGACY_SUFFIX, '');
+    const cap = _capOf(surface);
+    const title = sanitizeSlug(ctx.pushedName, cap) || sanitizeSlug(cur.pushedName, cap) || String(cur.slug ?? '').replace(LEGACY_SUFFIX, '');
+    let refused = null;
     if (!viaAlias && !fixed && !isForkEntry(cur) && title) {
-      const candidate = _slugFor(state, surface, resolved.primaryJid, title);
+      // ctx.uniqueTitle (an http chatbox's unique_title): a rename onto another chat's folder keeps the current one.
+      // A folder that is already this title's suffixed form (made without the flag) is this chat's own: no refusal.
+      const wanted = _slugFor(state, surface, resolved.primaryJid, title);
+      const held = ctx.uniqueTitle === true && surface === 'http' && wanted !== cur.slug && title.toLowerCase() !== String(cur.slug).toLowerCase() && _slugHolder(state, surface, title, resolved.primaryJid);
+      const candidate = held ? cur.slug : wanted;
+      if (held) refused = { title, holder: held[0] };
       if (candidate !== cur.slug) {
         renamedFrom = cur.slug;
         renamedTo = candidate;
@@ -1681,6 +1768,7 @@ export function ensureContact(state, surface, jid, ctx = {}) {
       changed,
       renamedFrom,
       renamedTo,
+      ...(refused ? { refused } : {}),
     };
   }
 
@@ -1691,16 +1779,20 @@ export function ensureContact(state, surface, jid, ctx = {}) {
   // the contact, AND so creation agrees with the name-tracking above (no rename
   // on the 2nd message). slugHint is a fallback for callers that pass only a slug
   // (e.g. a slash command), and 'contact' is the last-resort placeholder.
-  const baseSlug = sanitizeSlug(ctx.pushedName)
-    || sanitizeSlug(ctx.slugHint)
+  const baseSlug = sanitizeSlug(ctx.pushedName, _capOf(surface))
+    || sanitizeSlug(ctx.slugHint, _capOf(surface))
     || 'contact';
-  const holder = !fixed && baseSlug !== 'contact' && _slugHolder(state, surface, baseSlug, jid);   // two nameless chats are never one
+  // two nameless chats are never one; nor are two chatbox chats (one id per chat: no second id to merge, and a title can repeat)
+  const holder = !fixed && surface !== 'http' && baseSlug !== 'contact' && _slugHolder(state, surface, baseSlug, jid);
   const same = holder && holder[1].slug.replace(LEGACY_SUFFIX, '') === baseSlug ? holder[0] : null;
   const seen = same ? _firstSeenMs(same, holder[1], ctx.firstSeenOf) : null;
   if (seen != null && (ctx.now ?? Date.now()) - seen <= MERGE_WINDOW_MS) {
     nextBucket[jid] = { aliasOf: holder[0] };
     return { state: next, surface, jid: holder[0], slug: holder[1].slug, entry: holder[1], isNew: false, changed: true };
   }
+  // ctx.uniqueTitle (an http chatbox's unique_title): a title another chat holds refuses this chat (nothing created).
+  const taken = ctx.uniqueTitle === true && !fixed && surface === 'http' && _slugHolder(state, surface, baseSlug, jid);
+  if (taken) return { state, surface, jid, slug: null, entry: null, isNew: false, changed: false, refused: { title: baseSlug, holder: taken[0] } };
   const candidateSlug = fixed || _slugFor(state, surface, jid, baseSlug);
 
   // 3. Brand-new contact — the SLIM shape (operator 2026-07-02). The
@@ -1918,8 +2010,9 @@ export function deleteBeing(state, surface, jidOrSlug, being) {
 // block so its thread persists alongside the others — merged over the block's existing
 // fields (mode survives), and it then shows up as a resident (residentsOf), the intended
 // per-being conversation shape. `being` is REQUIRED (callers pass the resolved key).
-export function recordThread(state, surface, jidOrSlug, threadId, nowIso = nowIsoString(), being) {
-  return patchBeing(state, surface, jidOrSlug, being, { threadId, threadCreatedAt: nowIso, identityInjectedAt: nowIso });
+// `extra`: more fields stamped with the thread (brainpool's identityFeedHash — the feed it carried).
+export function recordThread(state, surface, jidOrSlug, threadId, nowIso = nowIsoString(), being, extra = {}) {
+  return patchBeing(state, surface, jidOrSlug, being, { threadId, threadCreatedAt: nowIso, identityInjectedAt: nowIso, ...extra });
 }
 
 // Resolve the primary entry for a jid OR slug within a surface (the same lookup
@@ -2095,27 +2188,31 @@ const _publicLayers = (layers) => layers.filter(({ file }) => file === IDENTITY_
 // NO MIGRATION (operator 2026-09-10): a conversation seeded before today keeps its
 // identity.d/ on disk, untouched — no shim, no dual read. New and reset rooms get directives/.
 //
-// COPY-IF-MISSING by default, the house skeleton convention (seed.mjs). `overwrite` re-copies
-// every layer instead: operator 2026-07-26, "all skeleton files are copied on refresh thread".
-// That is the capabilities refresher — an edited template (10-actions.md learning /ask) could
-// otherwise never reach a conversation that was seeded once, months ago.
+// COPY-IF-MISSING-OR-DIFFERENT by default (2026-11-27, "the room follows the node card"). A layer
+// is written when it is missing OR when what is on disk differs from what would be written — the
+// "write only when it changed" rule of writeCard (being-config-card.mjs). An unchanged file is
+// not touched (no mtime churn). Before this the default was copy-if-missing, so a card edited
+// after a room was seeded (a migration adding an action) never reached that room's directives/
+// until a rethread. (What the running thread has in CONTEXT is a separate question, decided in
+// brainpool turn() by the hash of the feed it last received.) `overwrite` re-copies every layer
+// unconditionally; with the default now converging on the same content it is nearly redundant
+// (it still rewrites byte-identical files and is kept, not removed, in this change).
 //
 // WHO PASSES overwrite:true, and A NOTE ON THE WORD "refresh". The 2026-07-26 ruling used
 // "refresh" to mean A THREAD INSTANCED ANEW; since 2026-09-10 that is called `rethread`, and
-// `refresh` is a DIFFERENT verb (re-feed into the RUNNING thread). Both re-copy this folder,
-// for the same capabilities-refresher reason, so the flag now has two callers:
+// `refresh` is a DIFFERENT verb (re-feed into the RUNNING thread). The flag has two callers:
 //
 //   brainpool.mjs turn(), `overwrite: fresh`  — a thread being instanced (a rethread, a reset,
-//                                               a dead session). A mid-thread turn passes
-//                                               false, so nothing is rewritten under a
-//                                               running brain.
+//                                               a dead session).
 //   commands.mjs agentsRefresh + agentsReset  — the operator asking for it outright.
 //
-// THE TRADE: a hand-edit to <room>/directives/ is discarded on the next overwrite. Intended —
-// these are consult COPIES; the source is the room template. /rooms create passes no overwrite
-// (copy-if-missing): a brand-new room's directives/ is already empty, so there is nothing to
-// re-copy — and copy-if-missing is the same never-clobber default every other seed path uses,
-// in case creation is ever retried against a room that already has layers.
+// THE TRADE: a hand-edit to <room>/directives/ is replaced on the NEXT TURN (it used to be only
+// on the next overwrite). Intended — these are consult COPIES; the source is the room template.
+// Two safety valves: the replaced file is first kept as directives/.bak/<file>.<timestamp>, and a
+// `<file>.local` beside a card (any content) opts that card out — it is never overwritten, not
+// even by `overwrite`.
+// /rooms create passes no overwrite: a brand-new room's directives/ is empty, so everything is
+// "missing" and written.
 //
 // NEVER throws — a seeding hiccup must not break a turn (or a /rooms create). Returns the
 // filenames it wrote.
@@ -2125,6 +2222,9 @@ export async function seedIdentityLayers(room, name, { io = {}, overwrite = fals
   const mkdirFn = io.mkdir ?? mkdir;
   const unlinkFn = io.unlink ?? unlink;
   const wrote = [];
+  const statFn = io.stat ?? stat;
+  const existsFn = async (p) => { try { await statFn(p); return true; } catch { return false; } };
+  const readOrNull = async (p) => { try { return await readFileFn(p, 'utf8'); } catch { return null; } };   // missing → null
   try {
     const shared = _sharedLayers(await _identityLayers(name));
     const layers = publicOnly ? _publicLayers(shared) : shared;
@@ -2144,9 +2244,14 @@ export async function seedIdentityLayers(room, name, { io = {}, overwrite = fals
     for (const { file, text } of layers) {
       if (!text.trim()) continue;                                  // an empty layer is not a file worth writing
       const fp = join(dir, file);
-      if (!overwrite) {
-        try { await readFileFn(fp, 'utf8'); continue; }            // already there — never clobber
-        catch { /* missing → seed below */ }
+      // OPT-OUT: a `<file>.local` beside the card means this room keeps its own copy — never touched.
+      if (await existsFn(`${fp}.local`)) continue;
+      const existing = await readOrNull(fp);
+      if (existing === text) { if (!overwrite) continue; }           // already there and the same — nothing to write
+      else if (typeof existing === 'string') {                        // replacing a different copy: keep it
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        await mkdirFn(join(dir, '.bak'), { recursive: true });
+        await writeFileFn(join(dir, '.bak', `${file}.${stamp}`), existing, 'utf8');
       }
       await writeFileFn(fp, text, 'utf8');
       wrote.push(file);

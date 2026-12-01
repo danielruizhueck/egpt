@@ -19,10 +19,15 @@
 //   GET  <ayde.path>/                    the Contoso team's read-only browser of EGPT_HOME (ayde.on; http-ayde.mjs), HTTP Basic;
 //                                        through the proxy (X-Forwarded-For or Forwarded) only up to ayde.public_max_level (default team)
 //   POST <ayde.path>/say                 {client, key, text}: a support line into a live chatbox conversation (ayde users, team and up); the widget shows it as "Soporte · <user>"
+//   <ayde.path>/secret/<session token>/…   the operator's secrets page (http-secrets.mjs; /<handle> secret opens the session), the token its auth, not ayde's
 //   GET  <ayde.path>/logout              401 + a signed-out page whose script overwrites each cached login so the next visit is challenged
+// before_line (per client, handled by beforeLine): a command awaited before each visitor line; exit 0 lets it on, anything
+// else throws {blocked, say}: the line is recorded only (backlog) and say(text) has the being say its fail_text after it.
 // A signed visitor's chat gets a title and a subtitle from its identity's claims (chat_title, chat_subtitle: templates
 // like topic_title, {school} · {short_name}; default {abrin} · {short_name} · {username}, and {user_type}), handed to
 // beforeLine, which records them in the conversation's folder for /ayde's chat lists; unsigned: none (the list says "Visitor").
+// The chat_title, rendered, is also the chatName the limb delivers for a signed visitor, with no client prefix: it names the
+// conversation's folder like a Telegram group's name (contacts.resolve); unsigned: <client>-<key>. The chat id stays http:<client>-<key>.
 // A session's messages (the last LOG_MAX) are kept in <stateDir>/http-messages/<sid>.json, so the
 // GET after a restart still returns them.
 // identity (per client, off by default): the host page's signed user, base64url(JSON).base64url(HMAC-SHA256);
@@ -35,6 +40,7 @@ import { parse as parseYaml } from 'yaml';
 import { mentionStatus } from '../auto-mode.mjs';
 import { stripInvisible } from '../invisible.mjs';
 import { createBrowser, checkUser, LEVELS, RESERVED_USER, SUPPORT } from './http-ayde.mjs';
+import { createSecretsPage } from './http-secrets.mjs';
 
 export const HTTP_PREFIX = 'http:';
 export const SUPPORT_MODE = 'accum';   // the mode a support line is gated by (owner 2026-11-09); the visitor's lines keep the conversation's
@@ -45,6 +51,8 @@ export const httpClientOf = (chatId) => CHAT_RE.exec(String(chatId ?? ''))?.[1] 
 export const CLIENT_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
 export const HTTP_DEFAULTS = Object.freeze({ path: '/chat', maxChars: 4000, rateMessages: 30, rateMinutes: 10, newSessions: 30, newSessionsMinutes: 60, sessionDays: 365 });
+// A team topic (team_group) is a VIEW of the visitor's conversation, never one: no conversations entry, folder or transcript
+// of its own; its lines tunnel into the conversation once (room-relay.mjs viewOf), and the being's replies reach it.
 // The limb's own texts: the 401's message, and two to the team topic. The panel's texts (title, placeholder,
 // waiting phrases, intro…) are the chatbox UI's, in its skin (UI_KEYS: read here only to say they moved).
 export const HTTP_STRINGS = Object.freeze({
@@ -148,8 +156,9 @@ export function renderTopicTitle(template, values = {}) {
 // ({school} {short_name} …, any claim of the token); a missing claim is empty, and a separator it leaves
 // dangling goes. '' when nothing is left.
 export const DEFAULT_CHAT_TITLE = '{abrin} · {short_name} · {username}', DEFAULT_CHAT_SUBTITLE = '{user_type}';
+export const CHAT_TITLE_MAX = 255;   // chat_title also names a signed visitor's folder (SLUG_MAX)
 export function renderChatLabel(template, claims = {}) {
-  return cutTitle(fillTitle(String(template), claims, true).replace(/^[\s·|,-]+|[\s·|,-]+$/g, '').replace(/(?:\s*[·|])+(?=\s*[·|])/g, ''), TOPIC_TITLE_MAX);
+  return cutTitle(fillTitle(String(template), claims, true).replace(/^[\s·|,-]+|[\s·|,-]+$/g, '').replace(/(?:\s*[·|])+(?=\s*[·|])/g, ''), CHAT_TITLE_MAX);
 }
 
 // A client's identity mode: `identity: <mode>`, or the mode of `identity: { mode, required, key }` (default
@@ -210,7 +219,7 @@ function clientConfig(name, c = {}, home = null) {
 // limbs.http.clients and limbs.http.chatboxes, what boot serves and reads. limbs.http.chatboxes names
 // top-level blocks, one chatbox each: a clients entry's keys, the limb's strings (HTTP_STRINGS) flat beside
 // them, beating a `strings:` map there (`identity` is the mode; its text stays in strings:). Its client,
-// in the URL and the chat ids, is its `url`, default its name. A block beats a clients entry of the
+// in the URL and the chat ids, is its `client_name`, default its name (`url` is the old name, still read). A block beats a clients entry of the
 // same client; a name with no block (a map) is skipped. Both logged. A chatbox with no `ui:` of its own
 // takes limbs.http.ui.
 const FLAT_STRINGS = Object.keys(HTTP_STRINGS).filter((k) => k !== 'identity');
@@ -222,9 +231,10 @@ export function chatboxesOf(cfg, log = () => {}) {
   const out = {}, blockOf = {};
   for (const name of chatboxNames(cfg)) {
     if (!isMap(cfg[name])) { log(`limbs.http.chatboxes names ${name}, but there is no ${name}: block — skipped`); continue; }
-    const { url, strings, ...keys } = cfg[name];
-    const client = url == null ? name : String(url);
-    if (blockOf[client]) { log(`the ${name}: block's url '${client}' is the ${blockOf[client]}: block's too — skipped`); continue; }
+    const { client_name, url, strings, ...keys } = cfg[name];
+    if (client_name == null && url != null) log(`the ${name}: block's url is now client_name — rename it`);
+    const client = String(client_name ?? url ?? name);
+    if (blockOf[client]) { log(`the ${name}: block's client_name '${client}' is the ${blockOf[client]}: block's too — skipped`); continue; }
     blockOf[client] = name;
     const own = {}, flat = {};
     for (const [k, v] of Object.entries(keys)) (FLAT_STRINGS.includes(k) ? flat : own)[k] = v;
@@ -238,6 +248,19 @@ export function chatboxesOf(cfg, log = () => {}) {
   return out;
 }
 
+// The JSON reply and the capped body read, shared with the secrets door (http-secrets.mjs createSecretsDoor, wired in boot).
+export const json = (res, status, body, headers = {}) => {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  res.end(JSON.stringify(body));
+};
+export const readBody = (req, limit) => new Promise((resolve, reject) => {
+  let size = 0, over = false;
+  const parts = [];
+  req.on('data', (b) => { size += b.length; if (size > limit) over = true; else parts.push(b); });
+  req.on('end', () => resolve(over ? null : Buffer.concat(parts).toString('utf8')));
+  req.on('error', reject);
+});
+
 export async function startHttpBridge({
   bind = '127.0.0.1',
   port,
@@ -248,13 +271,15 @@ export async function startHttpBridge({
   addressWithoutAt = true,
   trustProxy = false,      // the visitor's address: the last X-Forwarded-For entry, else the socket's
   stateDir = null,
-  beforeLine = null,      // ({ client, chatId, isNew, init, recap, identity, title, subtitle }), awaited before each line enters; recap() → the panel's lines so far as text, or null
+  beforeLine = null,      // ({ client, chatId, chatName, isNew, init, recap, identity, title, subtitle }), awaited before each line enters; recap() → the panel's lines so far as text, or null
   onEnd = null,           // ({ client, chatId, ended }), awaited by POST end before the history is cleared
   identityKey = () => null,   // (client) → its HMAC key, or null
   ayde = null,                // { path, on, public_max_level, scope }: /ayde, the team's browser of aydeRoot
   aydeRoot = null,            // EGPT_HOME
   aydeUsers = () => null,     // () → secrets/ayde.users' text, or null; asked on each request
   aydeRegistry = async () => null,   // () → the conversations registry (conversations.yaml): ayde.scope's chat ids → folders; asked on each request
+  secretSessions = null,      // createSecretSessions (http-secrets.mjs), the one /<handle> secret opens sessions in: the secrets page under <ayde.path>/secret/<token>/; null: no page
+  onSecret = () => {},        // ({ name, action, who, kind }) after each save or rename of a secret (the audit line; never the value)
   onIncoming,
   onLog: log = () => {},   // boot tags each line [http]
   now = () => Date.now(),
@@ -276,6 +301,10 @@ export async function startHttpBridge({
   if (aydeBase && (aydeBase === '//' || aydeBase.startsWith(base) || base.startsWith(aydeBase))) { log(`ayde off — its path ${aydeBase} overlaps the chatbox's ${base}`); aydeBase = null; }
   let aydeCap = ayde?.public_max_level ?? 'team';   // the highest level a public request opens
   if (aydeBase && !LEVELS.includes(aydeCap)) { log(`ayde: public_max_level '${aydeCap}' is not ${LEVELS.join(' | ')} — treated as team`); aydeCap = 'team'; }
+
+  // The secrets page lives under the same prefix as /ayde (<ayde.path>/secret/), which a public proxy already routes; its own auth is the session token.
+  let secretBase = secretSessions && home ? `/${String(ayde?.path ?? '/ayde').replace(/^\/+|\/+$/g, '')}/` : null;
+  if (secretBase && (secretBase === '//' || secretBase.startsWith(base) || base.startsWith(secretBase))) { log(`secrets page off — its path ${secretBase} overlaps the chatbox's ${base}`); secretBase = null; }
 
   // sid → { sid, client, lastAt, who, posts, chat }; client + lastAt + who persist across restarts.
   // who: whoOf the identity the session started with, null when unsigned.
@@ -402,10 +431,6 @@ export async function startHttpBridge({
     return hit && (c.identity === 'off' || hit.s.who === whoOf(c, idn.identity)) ? hit : null;
   };
 
-  const json = (res, status, body, headers = {}) => {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
-    res.end(JSON.stringify(body));
-  };
   const browser = aydeBase ? createBrowser({
     root: aydeRoot, json, log, now, scope: ayde.scope, registry: aydeRegistry, messagesDir, timeZone, say: (o) => supportLine(o),
     clients: [...clients.values()].map(({ name, label, idleMs }) => ({ name, label, idleMs })),
@@ -419,12 +444,12 @@ export async function startHttpBridge({
     const c = clients.get(client), chat = chats.get(key);
     if (!c || chat?.client !== client) return null;
     if ([...text].length > c.maxChars) return { error: 'too long', status: 413, max: c.maxChars };
-    const by = field(user), chatId = chatIdOf(chat), name = `${client}-${key}`;
+    const by = field(user), chatId = chatIdOf(chat), name = `${client}-${key}`;   // chat.name (last set by the visitor's line) is the folder's; none yet: the stored one stays
     const m = append(chat, 'support', text, true, by);
     const st = mentionStatus(text, wakeWords, { addressWithoutAt });
     log(`incoming [${name}] support ${by}`);
     deliver(text, {
-      chatId, chatName: name, chatType: 'private', network: 'http',
+      chatId, chatName: chat.name, chatType: 'private', network: 'http',
       userId: chatId, senderName: `${SUPPORT}${by}`, firstName: by,
       isSender: false, authorized: false, lineMode: SUPPORT_MODE,
       atEStart: st.atEStart, atEAnywhere: st.atEAnywhere,
@@ -433,16 +458,10 @@ export async function startHttpBridge({
     });
     return view(m);
   };
-  const readBody = (req, limit) => new Promise((resolve, reject) => {
-    let size = 0, over = false;
-    const parts = [];
-    req.on('data', (b) => { size += b.length; if (size > limit) over = true; else parts.push(b); });
-    req.on('end', () => resolve(over ? null : Buffer.concat(parts).toString('utf8')));
-    req.on('error', reject);
-  });
+  const secretsPage = secretBase ? createSecretsPage({ home, sessions: secretSessions, base: secretBase, json, readBody, audit: onSecret, now, log }) : null;
   const failures = new Map();
   const deliver = (body, from) => {
-    try { Promise.resolve(onIncoming?.(body, from)).catch((e) => log(`onIncoming threw — ${e?.message ?? e}`)); }
+    try { return Promise.resolve(onIncoming?.(body, from)).catch((e) => log(`onIncoming threw — ${e?.message ?? e}`)); }
     catch (e) { log(`onIncoming threw — ${e?.message ?? e}`); }
   };
 
@@ -466,21 +485,21 @@ export async function startHttpBridge({
   const addressOf = (req) => (trustProxy && String(req.headers['x-forwarded-for'] ?? '').split(',').map((a) => a.trim()).filter(Boolean).at(-1)) || req.socket.remoteAddress;
 
   // A visitor's line: on the panel and recorded, delivered to the being. The one path of a typed line and of the opening phrase.
-  const visitorLine = (c, s, text, place, n) => {
+  const visitorLine = (c, s, text, place, n, backlog = false) => {
     const chatId = chatIdOf(s.chat), name = `${c.name}-${s.chat.key}`;
     const m = append(s.chat, 'visitor', text, true);
     const st = mentionStatus(text, wakeWords, { addressWithoutAt });
     log(`incoming [${name}] visitor: ${JSON.stringify(text.slice(0, 60))}`);
-    deliver(place ? `(in ${place}) ${text}` : text, {
-      chatId, chatName: name, chatType: 'private', network: 'http',
+    const recorded = deliver(place ? `(in ${place}) ${text}` : text, {
+      chatId, chatName: s.chat.name ?? name, chatType: 'private', network: 'http',
       userId: chatId, senderName: 'visitor', firstName: 'visitor',
       isSender: false, authorized: false,   // a visitor is a stranger by design; the conversation's allowed_users admits it
       atEStart: st.atEStart, atEAnywhere: st.atEAnywhere,
       // the widget is a reply thread with the client's being: every visitor line addresses it
-      backlog: false, replyToBot: !!c.being, replyToBeing: c.being, isReaction: false, isTranscriptFromVoice: false,
+      backlog, replyToBot: !!c.being, replyToBeing: c.being, isReaction: false, isTranscriptFromVoice: false,
       msgKey: m.id, msgTs: n,
     });
-    return m;
+    return { m, recorded };
   };
 
   async function post(c, req, res, cors) {
@@ -508,7 +527,7 @@ export async function startHttpBridge({
     if (opens && !idn.identity) return refuse(c, res, { status: 401, error: 'identity required' }, cors);
     const who = whoOf(c, idn.identity);
     const key = typeof body?.id === 'string' && ID_RE.test(body.id) ? `${c.name} ${body.id}` : null;
-    if (key && posted.has(key)) return json(res, 200, await posted.get(key).reply, cors);
+    if (key && posted.has(key)) return answer(res, posted.get(key).reply, cors);
     const n = now();
     const budget = lined && c.identityTurns && who ? `${c.name} ${who}` : null;
     const spent = budget ? spentOf(budget, n) : [];
@@ -540,6 +559,8 @@ export async function startHttpBridge({
     }
     const { sid, s } = hit;
     const chatId = chatIdOf(s.chat), name = `${c.name}-${s.chat.key}`;
+    const chat = idn.identity ? { title: renderChatLabel(c.chatTitle, idn.identity.claims), subtitle: renderChatLabel(c.chatSubtitle, idn.identity.claims) } : {};
+    s.chat.name = chat.title || name;   // the conversation's name for the spine: a signed visitor's chat_title, else <client>-<key>
     const cold = !(n - (s.chat.warmAt ?? -Infinity) < COLD_MS);   // read before this line warms it: the widget's waiting_cold
     // nothing sent: a bare init under init: prime (no phrase), an opening into a thread that already has lines (a reload,
     // another tab or device: the conversation is ongoing), a bare init: true onto a resumed session
@@ -553,14 +574,26 @@ export async function startHttpBridge({
     s.chat.isNew = false;
     const reply = (async () => {
       try {
-        const chat = idn.identity ? { title: renderChatLabel(c.chatTitle, idn.identity.claims), subtitle: renderChatLabel(c.chatSubtitle, idn.identity.claims) } : {};
-        await beforeLine?.({ client: c.name, chatId, isNew, init, recap: (o) => recapOf(c, s.chat, o), identity: idn.identity, ...chat });
+        await beforeLine?.({ client: c.name, chatId, chatName: s.chat.name, isNew, init, recap: (o) => recapOf(c, s.chat, o), identity: idn.identity, ...chat });
       }
-      catch (e) { log(`${c.name}-${sid}: before the line — ${e?.message ?? e}`); }
-      if (!init) return { session: token, message: view(visitorLine(c, s, text, place, n)), cold };
+      catch (e) {
+        log(`${c.name}-${sid}: before the line — ${e?.message ?? e}`);
+        if (e?.refused) {   // a chat the spine cannot place (unique_title: its chat_title is another chat's): the line fails (409), not carried on, and leaves nothing
+          if (hit.started) forget(sid);
+          if (budget && !quiet) turns.set(budget, spent);
+          persist();
+          throw e;
+        }
+        if (e?.blocked) {   // before_line said no: the visitor's line on the record only, never dispatched; then the being says its fail_text
+          const { m, recorded } = visitorLine(c, s, text, place, n, true);
+          Promise.resolve(recorded).then(() => e.say?.(text)).catch((x) => log(`${c.name}-${sid}: before_line fail_text not said — ${x?.message ?? x}`));
+          return { session: token, message: view(m), cold };
+        }
+      }
+      if (!init) return { session: token, message: view(visitorLine(c, s, text, place, n).m), cold };
       log(`incoming [${name}] the visitor opened the chatbox`);
       deliver(`(opened the chatbox${place ? ` in ${place}` : ''}, signed in as ${signedAs(idn.identity)})`, {   // on the record only
-        chatId, chatName: name, chatType: 'private', network: 'http',
+        chatId, chatName: s.chat.name, chatType: 'private', network: 'http',
         userId: chatId, senderName: 'visitor', firstName: 'visitor',
         isSender: false, authorized: false,
         backlog: true, replyToBot: !!c.being, replyToBeing: c.being, isReaction: false, isTranscriptFromVoice: false,
@@ -569,7 +602,13 @@ export async function startHttpBridge({
       return { session: token };
     })();
     if (key) { posted.set(key, { at: n, reply }); reply.catch(() => posted.delete(key)); }
-    return json(res, 200, await reply, cors);
+    return answer(res, reply, cors);
+  }
+
+  // A line's answer: a refused one (beforeLine's {refused}) is a 409 the widget can show, no holder named (the log has it).
+  async function answer(res, reply, cors) {
+    try { return json(res, 200, await reply, cors); }
+    catch (e) { if (e?.refused) return json(res, 409, { error: 'title_taken', message: 'this name is already in use here' }, cors); throw e; }
   }
 
   // The visitor's "end conversation": the same session, token and conversation; onEnd gives it a
@@ -690,6 +729,7 @@ export async function startHttpBridge({
   // only — the website's server proxies the path) and refuses every preflight.
   async function serve(req, res) {
     const url = new URL(req.url, 'http://chatbox');
+    if (secretsPage && url.pathname.startsWith(`${secretBase}secret/`)) return secretsPage(req, res, url, url.pathname.slice(secretBase.length + 7).split('/'));
     if (aydeBase && `${url.pathname}/` === aydeBase) return aydeServe(req, res, url, []);
     if (aydeBase && url.pathname.startsWith(aydeBase)) return aydeServe(req, res, url, url.pathname.slice(aydeBase.length).split('/'));
     if (!url.pathname.startsWith(base)) return json(res, 404, { error: 'not found' });

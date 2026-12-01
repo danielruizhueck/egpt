@@ -58,7 +58,7 @@ import { htmlToMarkdown } from '../html-to-markdown.mjs';
 import { normalizeTokens, similarity } from '../text-similarity.mjs';
 import { makeWrapPersona } from './persona-wrap.mjs';
 import { stripNodeSignature, decodeNodeSignature, decodeBeingSignature } from '../node-signature.mjs';
-import { reactionAction, editAction, isLiveStreamFrame } from '../dispatch-line.mjs';
+import { reactionAction, editAction, deletionAction, isLiveStreamFrame } from '../dispatch-line.mjs';
 import { mentionStatus, mentionHits } from '../auto-mode.mjs';
 import { mediaKind } from '../media-kind.mjs';
 import { sha256Hex } from '../tools/decode-once.mjs';
@@ -552,6 +552,7 @@ export async function startBeeperBridge(opts = {}) {
     // Timer seam for the 👂 debounce + promotion (forwarded to incoming-media). undefined → real
     // setTimeout; tests inject a fake clock so no real wait is needed.
     scheduler = undefined,
+    mediaRetryDelaysMs = [3000, 15000],   // re-read + retry a refused mxc download: [awaited, background]
     // Poll-delay seam for createGroup's async-create recovery (see CREATE_GROUP_POLL_* above):
     // the wait between single-chat GETs while the just-created group syncs. Defaults to a real
     // timer; tests inject a no-op so the poll runs instantly.
@@ -1308,10 +1309,34 @@ export async function startBeeperBridge(opts = {}) {
         const r = await api('POST', '/v1/assets/download', { url: src });
         if (r?.srcURL?.startsWith('file://')) return fileUrlToPath(r.srcURL);
         if (r?.srcURL) return r.srcURL;
+        if (r?.error) onLog(`beeper: assets/download refused (${att.id}) — ${String(r.error).replace(/\s+/g, ' ').slice(0, 160)}`);
       } catch (e) { onLog(`beeper: assets/download failed (${att.id}) — ${e?.message ?? e}`); }
       return null;
     }
     return src || null;
+  }
+
+  // The arrival event can carry a provisional media id that assets/download rejects; the same message
+  // re-read a moment later carries the final one. Re-read it and return the matching attachment.
+  async function refreshAttachment(msg, att, idx) {
+    try {
+      const r = await api('GET', `/v1/chats/${encodeURIComponent(fullChatId(msg.chatID))}/messages?limit=25`);
+      const m = (Array.isArray(r?.items) ? r.items : []).find((x) => String(x?.id) === String(msg.id));
+      const atts = Array.isArray(m?.attachments) ? m.attachments : [];
+      return atts.find((a) => att?.id != null && a?.id === att.id) ?? atts[idx] ?? null;
+    } catch (e) { onLog(`beeper: media re-read failed (${att?.id}) — ${e?.message ?? e}`); return null; }
+  }
+
+  // Failed download of an mxc attachment: re-read the message and retry after each delay of
+  // mediaRetryDelaysMs. The first retry is awaited (the turn waits); later ones are returned as `later`.
+  async function downloadWithRefresh(msg, att, idx, delays) {
+    for (let i = 0; i < delays.length; i++) {
+      await sleep(delays[i]);
+      const fresh = await refreshAttachment(msg, att, idx);
+      const p = fresh ? await attachmentToLocalPath(fresh) : null;
+      if (p) return p;
+    }
+    return null;
   }
 
   // What onMedia is handed for one attachment; null when the download policy skips its kind. A pending
@@ -1357,11 +1382,24 @@ export async function startBeeperBridge(opts = {}) {
     if (mediaDownloadPolicy === 'off') return saved;
     const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
     if (!atts.length) return saved;
-    for (const att of atts) {
+    for (const [idx, att] of atts.entries()) {
       const meta = mediaMeta(msg, info, att, null, (att === voiceAtt) ? voiceCaption : (htmlToMarkdown(att?.caption) || htmlToMarkdown(msg.text) || null), backlog);
       if (!meta) continue;
-      const localPath = (att === voiceAtt && voicePath) ? voicePath : await attachmentToLocalPath(att);
-      if (!localPath) { onLog(`beeper: media download failed [${info.title}] att=${att?.id ?? '?'}`); continue; }
+      let localPath = (att === voiceAtt && voicePath) ? voicePath : await attachmentToLocalPath(att);
+      const isMxc = /^(local)?mxc:\/\//.test(att?.srcURL || '');
+      const [soon, ...rest] = mediaRetryDelaysMs;
+      if (!localPath && isMxc && soon != null) localPath = await downloadWithRefresh(msg, att, idx, [soon]);
+      if (!localPath) {
+        onLog(`beeper: media download failed [${info.title}] att=${att?.id ?? '?'}`);
+        if (isMxc && rest.length) {   // not awaited: saved to media/ when it lands, never announced to the turn
+          downloadWithRefresh(msg, att, idx, rest).then(async (p) => {
+            if (!p) { onLog(`beeper: media download gave up [${info.title}] att=${att?.id ?? '?'}`); return; }
+            try { await onMedia({ ...meta, localPath: p }); onLog(`beeper: media saved late [${info.title}] att=${att?.id ?? '?'}`); }
+            catch (e) { onLog(`beeper: onMedia threw — ${e?.message ?? e}`); }
+          }).catch(() => {});
+        }
+        continue;
+      }
       const { kind } = meta;
       try {
         // inText: this attachment is the one the voice branch already transcribed
@@ -1533,6 +1571,23 @@ export async function startBeeperBridge(opts = {}) {
     if (!chatID || !messageID || !reactionKey) { onLog(`beeper: un-reaction DROPPED — chat=${JSON.stringify(chatIDOrName)} resolved=${chatID} msg=${messageID} key=${JSON.stringify(reactionKey)}`); return false; }
     try { await api('DELETE', `/v1/chats/${encodeURIComponent(fullChatId(chatID))}/messages/${encodeURIComponent(messageID)}/reactions/${encodeURIComponent(reactionKey)}`); return true; }
     catch (e) { onLog(`beeper: un-reaction failed [${chatID}/${messageID}] — ${e?.message ?? e}`); return false; }
+  }
+  // THIS ACCOUNT'S REACTIONS ON A MESSAGE: GET /v1/chats/{c}/messages/{id} (Desktop API 5.0.0), reactions[]
+  // whose participant is one of this install's own identities (the isOneOf test _maybeEmitReactions uses).
+  // Their keys, or null when it cannot be told: no chat id, no identity of our own measured, the GET failed.
+  async function ownReactions(chatID, messageID) {
+    if (!isChatId(chatID) || !messageID) return null;
+    await _startupReady;
+    const ids = new Set(_selfIdentities.map(idKey).filter(Boolean));
+    if (!ids.size) return null;
+    try {
+      const m = await api('GET', `/v1/chats/${encodeURIComponent(fullChatId(chatID))}/messages/${encodeURIComponent(messageID)}`);
+      const keys = [];
+      for (const r of Array.isArray(m?.reactions) ? m.reactions : []) {
+        if (r?.reactionKey && await isOneOf(chatID, idKey(r.participantID), ids)) keys.push(String(r.reactionKey));
+      }
+      return keys;
+    } catch (e) { onLog(`beeper: could not read the reactions on [${chatID}/${messageID}] — ${e?.message ?? e}`); return null; }
   }
   // Beeper's attachment `type` enum hint, derived from the upload's mimeType.
   function attachmentType(mime) {
@@ -1912,7 +1967,7 @@ export async function startBeeperBridge(opts = {}) {
   // stage-direction; the original line stays in the transcript. Shape-agnostic —
   // works off the re-upsert's text, no edit-marker field required.
   async function _maybeEmitEdits(msg) {
-    if (!msg?.id || msg.type === 'REACTION') return;
+    if (!msg?.id || msg.type === 'REACTION' || msg.isDeleted === true) return;   // a deletion is not an edit: _maybeEmitDeletion, below
     const key = msgKeyOf(msg.chatID, msg.id);   // chat-qualified: Beeper ids are per-chat
     const cur = htmlToMarkdown(msg.text) || '';
     // OUR OWN streaming edit (a meta-engineer's 🤔→reply in-place edit): keep the
@@ -1965,6 +2020,44 @@ export async function startBeeperBridge(opts = {}) {
     catch (e) { onLog(`beeper: edit onIncoming threw — ${e?.message ?? e}`); }
   }
 
+  // DELETIONS (operator An, 2026-11-25: Irene deleted several messages in "Un grupo yen"; the
+  // transcript still held them, with nothing to say which). "Delete for everyone" is NOT a
+  // `message.deleted` event (that is a removal from Beeper's local store): its redaction handler
+  // re-upserts the SAME message id with isDeleted:true, text '' and no attachments. So it rides
+  // the message's re-upsert like an edit and surfaces like one — an append-only stage-direction
+  // through the same onIncoming; the recorded original is never touched.
+  //
+  // ONCE PER MESSAGE, EVER: the deleted state is marked in the persisted dedup set (`<id>|deleted`)
+  // the moment it is first SEEN, before any await — receipts re-upsert it, and a restart must not
+  // say it twice. A message this node never recorded (neither _seenText nor _processedIds knows
+  // it) has no line to mark: baseline only, as for edits and reactions. The quote is the last text
+  // _seenText holds; after a restart it is gone and the line names the id alone.
+  async function _maybeEmitDeletion(msg) {
+    if (!msg?.id || msg.type === 'REACTION' || msg.isDeleted !== true) return;
+    const key = msgKeyOf(msg.chatID, msg.id);
+    const deleted = `${msg.id}|deleted`;
+    if (_processedIds.has(msgKeyOf(msg.chatID, deleted))) return;
+    markProcessed(msg.chatID, deleted);
+    if (!_seenText.has(key) && !_processedIds.has(key)) return;
+    const info = await chatInfo(msg.chatID);
+    const network = msg.accountID || info.accountID || 'whatsapp';   // origin network (Beeper accountID); default 'whatsapp'
+    const author = senderDisplay(msg) || _idToName.get(msg.senderID) || 'someone';
+    onLog(`beeper: deletion #${msg.id} by ${author} [${info.title}]`);
+    const from = {
+      chatId: msg.chatID, chatName: info.title,
+      chatType: info.type === 'group' ? 'group' : 'private',
+      network,   // per-surface authorization namespace
+      userId: msg.senderID || msg.chatID, username: author,   // never the saved contact label (privacy)
+      firstName: author, senderName: author,
+      isSender: !!msg.isSender, authorized: !!msg.isSender || isAllowedUser(msg.senderID, network),
+      atEStart: false, atEAnywhere: false, replyToBot: false,
+      isReaction: false, isStageDirection: true, isTranscriptFromVoice: false,
+      msgKey: msg.id || null,
+    };
+    try { await onIncoming?.(deletionAction({ targetId: msg.id, snippet: stripNodeSignature(_seenText.get(key) ?? '') }), from); }
+    catch (e) { onLog(`beeper: deletion onIncoming threw — ${e?.message ?? e}`); }
+  }
+
   // TRANSCRIPTION IS OFF THE DISPATCH PATH (operator 2026-09-10: "a transcription in other
   // channel shouldn't have any bearing on whether a model is prompted" / "a model can be
   // prompted even though a transcription is running"). Dispatch used to be ONE global promise
@@ -2001,6 +2094,7 @@ export async function startBeeperBridge(opts = {}) {
     // already-processed message (deduped); both must still surface the reaction.
     await _maybeEmitReactions(msg);
     await _maybeEmitEdits(msg);   // a re-upsert with changed text → an edit stage-direction (before dedup)
+    await _maybeEmitDeletion(msg);   // a re-upsert with isDeleted → a deletion stage-direction (before dedup)
     if (msg.type === 'REACTION') return;   // bare reaction event: no body to route
     // First let any send still in flight in this chat finish resolving its CONFIRMED id — a send's
     // echo routinely arrives before its POST returns, so the id check below is EXACT, not a guess.
@@ -2452,6 +2546,7 @@ export async function startBeeperBridge(opts = {}) {
     // rides send()'s replyToMessageID.
     sendReaction:  (chatId, messageId, key)  => sendReaction(chatId, messageId, key),
     removeReaction: (chatId, messageId, key) => removeReaction(chatId, messageId, key),   // the 🎧 mark's removal (port `unreact`)
+    ownReactions:  (chatId, messageId)       => ownReactions(chatId, messageId),
     sendMedia:     (chatId, filePath, opts)  => sendMedia(chatId, filePath, opts),
     sendFailure:   (chatId)                  => _sendFailures.get(shortChatId(chatId)) ?? null,   // why the last send there failed (null once one lands)
     wasSentByUs:   (chatId, messageId)       => wasSentByUs(chatId, messageId),

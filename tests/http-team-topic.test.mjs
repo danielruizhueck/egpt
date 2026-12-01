@@ -30,6 +30,7 @@ afterEach(async () => {
   stopHttp = null;
   await fs.rm(ROOMS_FILE, { force: true });
   await fs.rm(join(_HOME, 'state'), { recursive: true, force: true });
+  await fs.rm(join(_HOME, 'conversations'), { recursive: true, force: true });   // a surviving folder is never re-written: each test starts on none
 });
 afterAll(async () => { try { await fs.rm(_HOME, { recursive: true, force: true }); } catch {} });
 
@@ -140,7 +141,7 @@ async function bootTeam(client = { team_group: GROUP, team_name: 'Equipo Contoso
       node_name: 'EDW', user_name: 'John',
       conversation_defaults: { allowed_users: ['owner-1'] },
       ...(block
-        ? { limbs: { telegram: { main: { account: 'edw_bot' } }, http: { port, chatboxes: ['contoso_marketer'] } }, contoso_marketer: { url: 'contoso', being: 'ed', title: 'Contoso', ...client } }
+        ? { limbs: { telegram: { main: { account: 'edw_bot' } }, http: { port, chatboxes: ['contoso_marketer'] } }, contoso_marketer: { client_name: 'contoso', being: 'ed', title: 'Contoso', ...client } }
         : { limbs: { telegram: { main: { account: 'edw_bot' } }, http: { port, clients: { contoso: { being: 'ed', title: 'Contoso', ...client } } } } }),
       agents: AGENTS,
     }),
@@ -202,9 +203,10 @@ describe('a chatbox client with a team_group', () => {
     const slug = n.slugOf(n.turns[0]);
     expect(made[0].body).toEqual({ chat_id: String(GROUP), name: `Contoso · ${slug.slice('contoso-'.length, 'contoso-'.length + 6)}` });
     await vi.waitFor(async () => expect(await Room.forChat('http', slug).members()).toEqual([{ kind: 'tg-group', id: TOPIC, state: 'active', replies: true, title: 'Equipo Contoso' }]), { timeout: 5000 });
-    // the session's being answers its visitor in mode mention; the topic holds it mute
+    // the session's being answers its visitor in mode mention; the topic is only a view: no entry, no folder
     expect(getContact(n.state(), 'http', `http:${slug}`).entry.agents.ed).toMatchObject({ default: true, mode: 'mention', allowed_users: ['*'] });
-    expect(getContact(n.state(), 'telegram', TOPIC).entry.agents.ed.mode).toBe('mute');
+    expect(getContact(n.state(), 'telegram', TOPIC)).toBeNull();
+    expect([...n.io.files.keys()].filter((k) => k.includes(join('conversations', 'telegram')))).toEqual([]);
     // another visitor, another topic
     const b = await n.post({ text: 'otra visita' });
     await vi.waitFor(() => expect(n.api.of('createForumTopic')).toHaveLength(2), { timeout: 5000 });
@@ -268,7 +270,7 @@ describe('a chatbox client with a team_group', () => {
     n.app.stop();
   });
 
-  it("our own copies in the topic (the recap, the visitor's line, the being's reply), handed back by Telegram, re-enter nowhere", async () => {
+  it("our own copies in the topic (the recap, the visitor's line, the being's reply), handed back by Telegram, re-enter nowhere (a view tunnels no echo)", async () => {
     const n = await bootTeam();
     const a = await n.post({ text: 'hola' });
     await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
@@ -280,7 +282,7 @@ describe('a chatbox client with a team_group', () => {
     const before = n.transcript(slug);
     const copies = n.inThread();
     n.api.updates(...copies.map((copy) => inTopic(copy.text, { message_id: copy.id, from: ME })));
-    await vi.waitFor(() => expect(n.lines.filter((l) => /echo: .*own output re-entered/.test(l))).toHaveLength(copies.length), { timeout: 5000 });
+    await vi.waitFor(() => expect(n.lines.filter((l) => /view: .*team topic; not tunnelled/.test(l))).toHaveLength(copies.length), { timeout: 5000 });
     await settle();
     expect(n.transcript(slug)).toBe(before);
     expect(n.turns).toHaveLength(2);
@@ -297,11 +299,83 @@ describe('a chatbox client with a team_group', () => {
     const slug = n.slugOf(n.turns[0]);
     n.api.updates(inTopic('Hola, soy Ana del equipo'));
     await vi.waitFor(() => expect(n.transcript(slug)).toContain('Hola, soy Ana del equipo'), { timeout: 5000 });
-    const topic = getContact(n.state(), 'telegram', TOPIC).entry;
-    expect(topic.parent_chat).toBeUndefined();
-    expect(topic.transcript).toBeUndefined();
-    expect(topic.slug).not.toBe(getContact(n.state(), 'telegram', `tg:${GROUP}`).entry.slug);
-    expect(topic.agents.ed).toEqual({ mode: 'mute' });
+    expect(getContact(n.state(), 'telegram', TOPIC)).toBeNull();   // a view: not a fork, not an entry
+    expect(n.turns).toHaveLength(1);
+    n.app.stop();
+  });
+
+  it('a team topic is a view: a line in it is logged once in the visitor\'s transcript, shown in the widget, wakes the being in the visitor\'s folder, and makes no telegram entry or folder', async () => {
+    const n = await bootTeam();
+    const a = await n.post({ text: 'hola' });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
+    const slug = n.slugOf(n.turns[0]);
+    await vi.waitFor(async () => expect(await Room.forChat('http', slug).members()).toHaveLength(1), { timeout: 5000 });
+    n.api.updates(inTopic('@ed manda el enlace'));
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session), 2)).toBe(true), { timeout: 5000 });
+    await settle();
+    expect(n.turns[1].cwd).toBe(n.turns[0].cwd);
+    expect(n.turns[1].m).toContain('manda el enlace');
+    expect(n.transcript(slug).split('\nAna@').length - 1).toBe(1);   // one record of the inbound line
+    expect((await n.messages(a.session)).some((m) => /Equipo Contoso: @ed manda el enlace$/.test(m.text))).toBe(true);
+    expect(getContact(n.state(), 'telegram', TOPIC)).toBeNull();
+    expect(Object.keys(n.state().contacts?.telegram ?? {})).toEqual([]);
+    expect([...n.io.files.keys()].filter((k) => k.includes(join('conversations', 'telegram')))).toEqual([]);
+    // the reply reaches the topic too
+    expect(n.inThread().map((m) => m.text)).toContainEqual(expect.stringMatching(/^🦉 respuesta a .*manda el enlace$/));
+    n.app.stop();
+  });
+
+  it('two visitors, two topics: a line in topic B reaches only conversation B', async () => {
+    const n = await bootTeam();
+    const a = await n.post({ text: 'visita A' });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
+    const b = await n.post({ text: 'visita B' });
+    await vi.waitFor(async () => expect(answered(await n.messages(b.session))).toBe(true), { timeout: 5000 });
+    await vi.waitFor(() => expect(n.api.of('createForumTopic')).toHaveLength(2), { timeout: 5000 });
+    const slugA = n.slugOf(n.turns.find((t) => t.m.includes('visita A')));
+    const slugB = n.slugOf(n.turns.find((t) => t.m.includes('visita B')));
+    await vi.waitFor(async () => expect(await Room.forChat('http', slugB).members()).toHaveLength(1), { timeout: 5000 });
+    const before = n.transcript(slugA);
+    n.api.updates(inTopic('@ed solo para B', { message_thread_id: 78 }));
+    await vi.waitFor(() => expect(n.turns).toHaveLength(3), { timeout: 5000 });
+    await settle();
+    expect(n.turns[2].cwd.split(/[\\/]/).at(-1)).toBe(slugB);
+    expect(n.transcript(slugB)).toContain('solo para B');
+    expect(n.transcript(slugA)).toBe(before);
+    expect((await n.messages(a.session)).some((m) => /solo para B/.test(m.text))).toBe(false);
+    expect(Object.keys(n.state().contacts?.telegram ?? {})).toEqual([]);
+    n.app.stop();
+  });
+
+  it('an old topic entry still in conversations.yaml: the line routes to the visitor anyway and the old entry is not written to', async () => {
+    const old = ensureContact(emptyState(), 'telegram', TOPIC, { pushedName: 'Contoso · old' });
+    const n = await bootTeam(undefined, { state: old.state });
+    const a = await n.post({ text: 'hola' });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
+    const slug = n.slugOf(n.turns[0]);
+    await vi.waitFor(async () => expect(await Room.forChat('http', slug).members()).toHaveLength(1), { timeout: 5000 });
+    const entryBefore = JSON.stringify(getContact(n.state(), 'telegram', TOPIC).entry);
+    n.api.updates(inTopic('@ed desde el tema viejo'));
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    await settle();
+    expect(n.turns[1].cwd).toBe(n.turns[0].cwd);
+    expect(n.transcript(slug)).toContain('desde el tema viejo');
+    expect(JSON.stringify(getContact(n.state(), 'telegram', TOPIC).entry)).toBe(entryBefore);
+    expect([...n.io.files.keys()].filter((k) => k.includes(join('conversations', 'telegram')))).toEqual([]);
+    n.app.stop();
+  });
+
+  it('a topic that is NOT a room member behaves as before: its own conversation, registered by its first line, its own transcript', async () => {
+    const n = await bootTeam();
+    const a = await n.post({ text: 'hola' });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
+    const slug = n.slugOf(n.turns[0]);
+    const before = n.transcript(slug);
+    n.api.updates(inTopic('una linea suelta', { message_thread_id: 90 }));
+    await vi.waitFor(() => expect(getContact(n.state(), 'telegram', `tg:${GROUP}/90`)).not.toBeNull(), { timeout: 5000 });
+    await settle();
+    expect(n.transcript(slug)).toBe(before);
     expect(n.turns).toHaveLength(1);
     n.app.stop();
   });
@@ -422,6 +496,164 @@ describe('a chatbox client with no team_group', () => {
 
 describe('a signed visitor (identity)', () => {
   const client = (identity = 'required') => ({ team_group: GROUP, team_name: 'Equipo Contoso', identity, topic_title: CONTOSO_TITLE });
+
+  // The folder of a signed visitor is its rendered chat_title (no client prefix), through contacts.resolve like any limb's chat name.
+  const JD = { abrin: 'abc', user_type: 'P', short_name: 'Jane Doe', username: 'jdoe' };
+  const TITLE = '{abrin}-{user_type}-{username}-{short_name}';
+  const dirOf = (cwd) => cwd.split(/[\\/]/).at(-1);
+
+  it('folder: a signed visitor\'s folder is its rendered chat_title; the user card and the team topic land in that folder', async () => {
+    const n = await bootTeam({ ...client(), chat_title: TITLE });
+    const identity = signed(JD);
+    const a = await n.post({ text: 'hola', identity });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, identity))).toBe(true), { timeout: 5000 });
+    expect(dirOf(n.turns[0].cwd)).toBe('abc-P-jdoe-Jane Doe');
+    const card = JSON.parse(await fs.readFile(join(n.turns[0].cwd, 'desktop', 'user.json'), 'utf8'));
+    expect(card).toMatchObject({ abrin: 'abc', username: 'jdoe', title: 'abc-P-jdoe-Jane Doe' });
+    await vi.waitFor(() => expect(n.api.of('createForumTopic')).toHaveLength(1), { timeout: 5000 });
+    await vi.waitFor(async () => expect(await fs.readFile(ROOMS_FILE, 'utf8')).toContain('abc-P-jdoe-Jane Doe'), { timeout: 5000 });
+    expect(Object.values(n.state().contacts.http).map((e) => e.slug)).toEqual(['abc-P-jdoe-Jane Doe']);
+    expect(Object.keys(n.state().contacts.http)[0]).toMatch(/^http:contoso-[0-9a-f]{16}$/);   // the chat id is unchanged
+    n.app.stop();
+  });
+
+  it('folder: an unsigned visitor keeps <client>-<key>', async () => {
+    const n = await bootTeam({ ...client('optional'), chat_title: TITLE });
+    const a = await n.post({ text: 'hola' });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
+    expect(dirOf(n.turns[0].cwd)).toMatch(/^contoso-[0-9a-f]{16}$/);
+    n.app.stop();
+  });
+
+  it('folder: a changed claim renames the folder and keeps the thread', async () => {
+    const n = await bootTeam({ ...client(), chat_title: TITLE }, { realFs: true });
+    const a = await n.post({ text: 'uno', identity: signed(JD) });
+    await vi.waitFor(() => expect(n.turns).toHaveLength(1), { timeout: 5000 });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, signed(JD)))).toBe(true), { timeout: 5000 });
+    const b = await n.post({ session: a.session, text: 'dos', identity: signed({ ...JD, short_name: 'Jane Roe' }) });
+    expect(b.session).toBe(a.session);
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    expect(dirOf(n.turns[0].cwd)).toBe('abc-P-jdoe-Jane Doe');
+    expect(dirOf(n.turns[1].cwd)).toBe('abc-P-jdoe-Jane Roe');
+    expect(n.turns[1].session).toBe(n.turns[0].session);
+    await expect(fs.access(n.turns[0].cwd)).rejects.toThrow();
+    await fs.access(join(n.turns[1].cwd, 'desktop', 'user.json'));
+    n.app.stop();
+  });
+
+  // The card's files belong to the folder: a fresh line writes them only where missing; a later claim change refreshes only card_claims keys.
+  const cardOf = (cwd) => ({ json: join(cwd, 'desktop', 'user.json'), md: join(cwd, 'desktop', 'user.md') });
+  const firstLine = async (n, claims = JD) => {
+    const a = await n.post({ text: 'uno', identity: signed(claims) });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, signed(claims)))).toBe(true), { timeout: 5000 });
+    return a;
+  };
+  const chatIdOf = (n, cwd) => Object.keys(n.state().contacts.http).find((k) => n.state().contacts.http[k].slug === dirOf(cwd));
+
+  it('card: entry present, folder deleted: the user card is written again', async () => {
+    const n = await bootTeam({ ...client(), chat_title: TITLE }, { realFs: true });
+    const a = await firstLine(n);
+    const cwd = n.turns[0].cwd;
+    await fs.rm(cwd, { recursive: true, force: true });
+    await n.post({ session: a.session, text: 'dos', identity: signed(JD) });
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    expect(JSON.parse(await fs.readFile(cardOf(cwd).json, 'utf8'))).toMatchObject({ username: 'jdoe' });
+    expect(await fs.readFile(cardOf(cwd).md, 'utf8')).toMatch(/^Verified by the site: Jane Doe/);
+    n.app.stop();
+  });
+
+  it('card: a surviving folder whose entry is gone keeps an operator-edited user.json and user.md', async () => {
+    const n = await bootTeam({ ...client(), chat_title: TITLE }, { realFs: true });
+    const a = await firstLine(n);
+    const cwd = n.turns[0].cwd, { json, md } = cardOf(cwd);
+    await fs.writeFile(json, '{"abrin":"abc","nota":"del operador"}\n');
+    await fs.writeFile(md, 'nota del operador\n');
+    delete n.state().contacts.http[chatIdOf(n, cwd)];
+    await n.post({ session: a.session, text: 'dos', identity: signed(JD) });
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    expect(await fs.readFile(json, 'utf8')).toBe('{"abrin":"abc","nota":"del operador"}\n');
+    expect(await fs.readFile(md, 'utf8')).toBe('nota del operador\n');
+    n.app.stop();
+  });
+
+  it('card: a claim change refreshes only the card_claims keys; operator fields and user.md stay', async () => {
+    const n = await bootTeam({ ...client(), chat_title: TITLE, card_claims: ['cuentas'] }, { realFs: true });
+    const a = await firstLine(n, { ...JD, cuentas: [1] });
+    const { json, md } = cardOf(n.turns[0].cwd);
+    const card = JSON.parse(await fs.readFile(json, 'utf8'));
+    await fs.writeFile(json, JSON.stringify({ ...card, nota: 'del operador' }));
+    await fs.writeFile(md, 'nota del operador\n');
+    await n.post({ session: a.session, text: 'dos', identity: signed({ ...JD, cuentas: [1, 2] }) });
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    expect(JSON.parse(await fs.readFile(json, 'utf8'))).toMatchObject({ nota: 'del operador', cuentas: [1, 2], username: 'jdoe' });
+    expect(await fs.readFile(md, 'utf8')).toBe('nota del operador\n');
+    n.app.stop();
+  });
+
+  it('seed: a rename keeps the entry and the folder, so it is not seeded again', async () => {
+    const seed = join(_HOME, 'seeds', 'contoso');
+    await fs.mkdir(seed, { recursive: true });
+    await fs.writeFile(join(seed, 'notas.md'), 'n');
+    try {
+      const n = await bootTeam({ ...client(), chat_title: TITLE, seed: 'seeds/contoso' }, { realFs: true });
+      const a = await firstLine(n);
+      await fs.rm(join(n.turns[0].cwd, 'notas.md'));
+      n.lines.length = 0;
+      await n.post({ session: a.session, text: 'dos', identity: signed({ ...JD, short_name: 'Jane Roe' }) });
+      await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+      expect(dirOf(n.turns[1].cwd)).toBe('abc-P-jdoe-Jane Roe');
+      expect(existsSync(join(n.turns[1].cwd, 'notas.md'))).toBe(false);
+      expect(n.lines.some((l) => /its desk is seeded/.test(l))).toBe(false);
+      n.app.stop();
+    } finally { await fs.rm(join(_HOME, 'seeds'), { recursive: true, force: true }); }
+  });
+
+  const who2 = { ...JD, username: 'jroe', short_name: 'Jim Roe' };
+  const raw = (n, body) => fetch(`${n.url}messages`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+  it('folder: by default (unique_title off) two chats with one title never share a folder: the second takes its chat id tail', async () => {
+    const n = await bootTeam({ ...client(), chat_title: '{abrin}' });
+    const a = await n.post({ text: 'uno', identity: signed(JD) });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, signed(JD)))).toBe(true), { timeout: 5000 });
+    const b = await n.post({ text: 'dos', identity: signed(who2) });
+    await vi.waitFor(async () => expect(answered(await n.messages(b.session, signed(who2)))).toBe(true), { timeout: 5000 });
+    expect(a.session).not.toBe(b.session);
+    const [d1, d2] = n.turns.map((t) => dirOf(t.cwd));
+    expect(d1).toBe('abc');
+    expect(d2).toMatch(/^abc-[0-9a-f]{6}$/);
+    expect(n.lines.some((l) => l.includes('is refused'))).toBe(false);
+    n.app.stop();
+  });
+
+  it('folder: unique_title refuses the second visitor with 409 title_taken (no holder in the body, holder in the log, nothing made); the first returns freely; other titles are fine', async () => {
+    const n = await bootTeam({ ...client(), chat_title: '{abrin}', unique_title: true });
+    const a = await n.post({ text: 'uno', identity: signed(JD) });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, signed(JD)))).toBe(true), { timeout: 5000 });
+    const r = await raw(n, { text: 'dos', identity: signed(who2) });
+    expect(r.status).toBe(409);
+    expect(await r.json()).toEqual({ error: 'title_taken', message: 'this name is already in use here' });
+    await settle();
+    expect(n.lines.some((l) => l.includes('chatbox: chat_title "abc" is already http:contoso-') && l.includes("'s folder — the template must name a unique claim (e.g. {username}); this visitor is refused"))).toBe(true);
+    expect(n.turns).toHaveLength(1);
+    expect(Object.values(n.state().contacts.http).map((e) => e.slug)).toEqual(['abc']);
+    const again = await n.post({ session: a.session, text: 'tres', identity: signed(JD) });   // the holder itself is never refused
+    expect(again.session).toBe(a.session);
+    await vi.waitFor(() => expect(n.turns).toHaveLength(2), { timeout: 5000 });
+    const c = await n.post({ text: 'cuatro', identity: signed({ ...JD, abrin: 'xyz' }) });
+    await vi.waitFor(async () => expect(answered(await n.messages(c.session, signed({ ...JD, abrin: 'xyz' })))).toBe(true), { timeout: 5000 });
+    expect(Object.values(n.state().contacts.http).map((e) => e.slug).sort()).toEqual(['abc', 'xyz']);
+    n.app.stop();
+  });
+
+  it('folder: a long chat_title is cut at 255 characters', async () => {
+    const n = await bootTeam({ ...client(), chat_title: '{short_name} {short_name} {short_name} {short_name}' });   // each claim is cut at 80 first
+    const who = { ...JD, short_name: 'N'.repeat(400) };
+    const a = await n.post({ text: 'uno', identity: signed(who) });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, signed(who)))).toBe(true), { timeout: 5000 });
+    expect(dirOf(n.turns[0].cwd).length).toBeLessThanOrEqual(255);
+    expect(dirOf(n.turns[0].cwd).length).toBeGreaterThan(200);
+    n.app.stop();
+  });
 
   it('a valid token: the topic is "<abrin> <user_type> <short_name> (<username>)", and the user is on the desk (desktop/user.json, desktop/user.md), never the token', async () => {
     const n = await bootTeam(client());
@@ -576,7 +808,7 @@ describe('a signed visitor (identity)', () => {
       const identity = signed(JP);
       const i = await n.post({ kind: 'init', identity, prime_text: 'revisa mis notas' });
       await vi.waitFor(() => expect(n.turns).toHaveLength(1), { timeout: 5000 });
-      expect(n.turns[0].cwd).toMatch(/contoso-[0-9a-f]{16}/);
+      expect(n.turns[0].cwd).toMatch(/conversations[\\/]http[\\/]IEV · Juan Pérez · jperez$/);   // the folder: the visitor's chat_title
       expect(n.turns[0].m).toContain('revisa mis notas');
       expect(n.turns[0].m).not.toMatch(/opened the chatbox|nothing to answer yet/);
       await vi.waitFor(async () => expect((await n.messages(i.session, identity)).filter((m) => m.from === 'being' && m.done)).toHaveLength(1), { timeout: 5000 });
@@ -624,7 +856,7 @@ describe('a signed visitor (identity)', () => {
     const identity = signed({ ...JP, user_id: 4711 });
     const i = await n.post({ kind: 'init', identity });
     expect(i.session).toEqual(expect.any(String));
-    const folders = () => [...n.io.files.keys()].filter((f) => /[\\/]conversations[\\/]http[\\/]contoso-[0-9a-f]{16}[\\/]transcript\.md$/.test(f));
+    const folders = () => [...n.io.files.keys()].filter((f) => /[\\/]conversations[\\/]http[\\/][^\\/]+[\\/]transcript\.md$/.test(f));
     await vi.waitFor(() => expect(folders()).toHaveLength(1), { timeout: 5000 });
     const slug = folders()[0].split(/[\\/]/).at(-2);
     await vi.waitFor(() => expect(n.transcript(slug)).toContain('(opened the chatbox, signed in as {"abrin":"IEV","user_type":"P","short_name":"Juan Pérez","username":"jperez","user_id":4711})'), { timeout: 5000 });
@@ -652,6 +884,135 @@ describe('a signed visitor (identity)', () => {
     expect(name).toHaveLength(128);
     expect(name).toMatch(/^IEV P Nombre Nombre .*…$/);
     await vi.waitFor(async () => expect(answered(await n.messages(a.session, identity))).toBe(true), { timeout: 5000 });
+    n.app.stop();
+  });
+});
+
+// before_line (per chatbox): a command run before each visitor line, awaited; nonzero, a spawn error or the timeout
+// blocks the line (recorded only), and the being says fail_text. A tiny node script stands in for the command.
+describe('a chatbox with before_line', () => {
+  const FAIL = 'Sorry, I cannot read right now.';
+  const dirs = [];
+  afterAll(async () => { for (const d of dirs) await fs.rm(d, { recursive: true, force: true }); });
+  // mode: the script's behaviour — ok | fail (stderr + exit 1) | sleep (never finishes by itself)
+  async function hooked(mode, over = {}) {
+    const dir = await fs.mkdtemp(join(process.env.TMPDIR || '/tmp', 'egpt-before-line-'));
+    dirs.push(dir);
+    const out = join(dir, 'seen.json');
+    const script = join(dir, 'hook.mjs');
+    await fs.writeFile(script, `import { writeFileSync, readFileSync } from 'node:fs';
+const [out, mode, folder] = process.argv.slice(2);
+const seen = (() => { try { return JSON.parse(readFileSync(out, 'utf8')); } catch { return []; } })();
+seen.push({ pid: process.pid, folder, stdin: readFileSync(0, 'utf8') });
+writeFileSync(out, JSON.stringify(seen));
+if (mode === 'fail') { console.error('no access: ' + 'x'.repeat(300)); process.exit(1); }
+if (mode === 'sleep') setInterval(() => {}, 1000);
+`);
+    const n = await bootTeam({ identity: 'required', init: 'prime', team_group: GROUP, team_name: 'Equipo Contoso', before_line: { command: [process.execPath, script, out, mode, '{folder}'], fail_text: FAIL, ...over } });
+    const seen = async () => { try { return JSON.parse(await fs.readFile(out, 'utf8')); } catch { return []; } };
+    return { n, seen };
+  }
+  const folderOf = (n) => n.turns[0]?.cwd;
+
+  it('exit 0: the line is dispatched as today; the command got {folder} filled and stdin with folder, chat_id, client and claims', async () => {
+    const { n, seen } = await hooked('ok');
+    const identity = signed(JP);
+    const a = await n.post({ text: 'hola', identity });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session, identity))).toBe(true), { timeout: 5000 });
+    const [one] = await seen();
+    expect(one.folder).toBe(folderOf(n));
+    const stdin = JSON.parse(one.stdin);
+    expect(stdin).toMatchObject({ folder: folderOf(n), client: 'contoso', claims: expect.objectContaining(JP) });
+    expect(stdin.chat_id).toMatch(/^http:contoso-/);
+    expect(Object.keys(stdin).sort()).toEqual(['chat_id', 'claims', 'client', 'folder']);
+    expect(n.lines.join('\n')).not.toMatch(/before_line/);
+    n.app.stop();
+  });
+
+  it('an unsigned visitor: claims is null on stdin', async () => {
+    const n = await bootTeam({ identity: 'optional', before_line: { command: [process.execPath, '-e', "process.stdin.pipe(require('fs').createWriteStream(process.argv[1]))", join(_HOME, 'seen-unsigned.json')] } });
+    await n.post({ text: 'hola' });
+    await vi.waitFor(async () => expect(JSON.parse(await fs.readFile(join(_HOME, 'seen-unsigned.json'), 'utf8'))).toMatchObject({ claims: null, client: 'contoso' }), { timeout: 5000 });
+    n.app.stop();
+  });
+
+  it('exit 1: no dispatch; the visitor line is recorded (transcript, panel, topic); then fail_text is said as the being; one log line, no claims', async () => {
+    const { n } = await hooked('fail');
+    const identity = signed(JP);
+    const a = await n.post({ text: 'abre mis notas', identity });
+    expect(a.message).toMatchObject({ from: 'visitor', text: 'abre mis notas' });
+    await vi.waitFor(async () => expect((await n.messages(a.session, identity)).filter((m) => m.from === 'being' && m.text.includes(FAIL))).toHaveLength(1), { timeout: 5000 });
+    await settle();
+    expect(n.turns).toEqual([]);
+    const all = await n.messages(a.session, identity);
+    expect(all.map((m) => m.from)).toEqual(['visitor', 'being']);
+    const slug = [...n.io.files.keys()].find((f) => /transcript\.md$/.test(f)).split(/[\\/]/).at(-2);
+    const t = n.transcript(slug);
+    expect(t.indexOf('abre mis notas')).toBeGreaterThan(-1);
+    expect(t.indexOf(FAIL)).toBeGreaterThan(t.indexOf('abre mis notas'));
+    await vi.waitFor(() => expect(n.inThread().map((m) => m.text).slice(-2)).toEqual([expect.stringMatching(/visitor: abre mis notas$/), expect.stringContaining(FAIL)]), { timeout: 5000 });
+    const mine = n.lines.filter((l) => /before the line — before_line: /.test(l));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toContain('before_line: exit 1: no access: ');
+    expect(mine[0].split('no access: ')[1].length).toBeLessThanOrEqual(200);
+    expect(n.lines.join('\n')).not.toContain('jperez');
+    n.app.stop();
+  });
+
+  it('timeout: the same as exit 1, and the process is killed', async () => {
+    const { n, seen } = await hooked('sleep', { timeout_ms: 400 });
+    const identity = signed(JP);
+    const a = await n.post({ text: 'hola', identity });
+    expect(a.message).toMatchObject({ from: 'visitor' });
+    await vi.waitFor(async () => expect((await n.messages(a.session, identity)).filter((m) => m.text?.includes(FAIL))).toHaveLength(1), { timeout: 5000 });
+    expect(n.turns).toEqual([]);
+    expect(n.lines.join('\n')).toMatch(/before the line — before_line: timeout/);
+    const [one] = await seen();
+    expect(() => process.kill(one.pid, 0)).toThrow();
+    n.app.stop();
+  });
+
+  it('a command that cannot start: the same as exit 1', async () => {
+    const n = await bootTeam({ identity: 'required', team_group: GROUP, before_line: { command: '/nonexistent/acme-refresh', fail_text: FAIL } });
+    const identity = signed(JP);
+    const a = await n.post({ text: 'hola', identity });
+    await vi.waitFor(async () => expect((await n.messages(a.session, identity)).filter((m) => m.text?.includes(FAIL))).toHaveLength(1), { timeout: 5000 });
+    expect(n.turns).toEqual([]);
+    n.app.stop();
+  });
+
+  it('init: prime: the opening phrase runs the command; a bare init (init: true, or no phrase) does not', async () => {
+    const { n, seen } = await hooked('ok');
+    const identity = signed(JP);
+    const bare = await n.post({ kind: 'init', identity });
+    await settle();
+    expect(await seen()).toEqual([]);
+    expect(n.turns).toEqual([]);
+    await n.post({ kind: 'init', session: bare.session, identity, prime_text: 'revisa mis notas' });
+    await vi.waitFor(() => expect(n.turns).toHaveLength(1), { timeout: 5000 });
+    expect(await seen()).toHaveLength(1);
+    n.app.stop();
+    const t = await bootTeam({ identity: 'required', init: true, before_line: { command: '/nonexistent/acme-refresh' } });
+    await t.post({ kind: 'init', identity });
+    await settle();
+    expect(t.lines.join('\n')).not.toMatch(/before_line/);
+    t.app.stop();
+  });
+
+  it('the opening phrase blocked: recorded, not dispatched, fail_text said', async () => {
+    const { n } = await hooked('fail');
+    const identity = signed(JP);
+    const i = await n.post({ kind: 'init', identity, prime_text: 'revisa mis notas' });
+    await vi.waitFor(async () => expect((await n.messages(i.session, identity)).map((m) => m.text.replace(/^🦉 /, ''))).toEqual(['revisa mis notas', FAIL]), { timeout: 5000 });
+    expect(n.turns).toEqual([]);
+    n.app.stop();
+  });
+
+  it('unset: a line is dispatched as today and nothing about before_line is logged', async () => {
+    const n = await bootTeam();
+    const a = await n.post({ text: 'hola' });
+    await vi.waitFor(async () => expect(answered(await n.messages(a.session))).toBe(true), { timeout: 5000 });
+    expect(n.lines.join('\n')).not.toMatch(/before_line/);
     n.app.stop();
   });
 });

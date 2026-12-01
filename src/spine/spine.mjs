@@ -25,6 +25,7 @@ import { createTurns } from './turns.mjs';
 import { makeSerialByKey } from '../serial-by-key.mjs';
 import { INTAKE_LANES } from './lag-probe.mjs';
 import { createLiveness, workOf } from './liveness.mjs';
+import { logLine as logLineOf } from '../tools/template.mjs';
 // WHICH CONNECTION AN OUTBOUND GOES OUT ON — the ONE resolver (sender.mjs makeOutbound), not a
 // fourth local copy of `bridgeOf(being) ?? bridge`.
 import { makeOutbound, elapsed } from './sender.mjs';
@@ -174,6 +175,7 @@ export function createSpine({
   // A BEING DOES NOT WAKE ON A FRAME ANOTHER NODE'S SPINE COMMITTED (operator 2026-08-31).
   guardOverride = null,                // optional (surface, chatId) => { turns?, window? } | null — the conversation's per-channel guard override (conversations.yaml). Null = node defaults only.
   fromThisNode = () => false,          // (ev) => did THIS node's own spine commit this text? boot: `ev.fromNode != null && !fromOtherNode(getConfig(), ev)` — the SAME ownNodeNamesOf set every other "who are we" question reads. The guard's third bucket (stop-guard turnKind 'echo'): our own ⏳ placeholder coming back through Beeper is bookkeeping, so it neither counts toward the loop cap nor resets it (kg 2026-09-20, "🌴FAMILIA MUESTRA🌴"). Default false = never our own frame, byte-identical to before.
+  logLine = (kind, vars) => logLineOf({}, kind, { node: '?', ...vars }),   // (kind, vars) => the text for a system_messages kind, or null when blanked (boot: config.yaml system_messages)
   logToGroup = null,                   // optional (text) => Promise — boot's log_to_group poster (node-prefixed there). Liveness reports a being that did not answer whether its long background work is still needed. Null ⇒ the note is all there is.
   backgroundWork = null,               // optional () => [{ being, chatId, description, since }] — every warm session's live background tasks (boot: the pool's); the restart drain waits for them
   allBackground = null,                // optional, same shape — every live background task whoever holds the process (boot: the pool's); what a /standdown ends
@@ -255,7 +257,7 @@ export function createSpine({
   if (commands) commands = new Proxy(commands, { get: (t, k) => (k === 'run' && typeof t[k] === 'function' ? ordered(t[k].bind(t)) : Reflect.get(t, k)) });
   // LIVENESS (src/spine/liveness.mjs): a running turn and a chat's background work stay visibly
   // alive in the chat; long background work is asked about through the wake path below.
-  const liveness = createLiveness({ sender, allBackground, outcomeOf: backgroundOutcome, now: () => clock.now(), everyMs: livenessEveryMs, backgroundEveryMs: livenessBackgroundEveryMs, backgroundChangeMs: livenessBackgroundChangeMs, stopped: () => !!stopSwitch?.present(), timeZone, labelOf, note, ask: (o) => wakeOnBackground(o), report: logToGroup });
+  const liveness = createLiveness({ sender, allBackground, outcomeOf: backgroundOutcome, now: () => clock.now(), everyMs: livenessEveryMs, backgroundEveryMs: livenessBackgroundEveryMs, backgroundChangeMs: livenessBackgroundChangeMs, stopped: () => !!stopSwitch?.present(), timeZone, labelOf, note, ask: (o) => wakeOnBackground(o), report: logToGroup, format: logLine });
 
   // --- GUARD (C7.7): the SINGLE per-channel loop-breaker + human STOP/RESUME, wired at
   //     THIS chokepoint (handleFast) through which every inbound turn flows. Injected, so
@@ -645,9 +647,11 @@ export function createSpine({
     if (bg.length) d.bgSeenAt = now;
     if (now >= d.noticeAt) {
       d.noticeAt = now + RESTART_DRAIN_NOTICE_MS;
-      const line = `restart waiting ${elapsed(waited)} for ${[t.n && `${t.n} turn(s): ${t.list}`, bg.length && `background work: ${bg.map(bgLabel).join('; ')}`].filter(Boolean).join('; ')}. Send /restart force to proceed.`;
+      const waitingFor = [t.n && `${t.n} turn(s): ${t.list}`, bg.length && `background work: ${bg.map(bgLabel).join('; ')}`].filter(Boolean).join('; ');
+      const line = `restart waiting ${elapsed(waited)} for ${waitingFor}. Send /restart force to proceed.`;
       note(`drain: ${line}`);
-      if (logToGroup) Promise.resolve(logToGroup(line)).catch((e) => note(`drain: logging group refused the line — ${e?.message ?? e}`));
+      const drainLine = logToGroup ? logLine('drain_waiting', { elapsed: elapsed(waited), details: waitingFor }) : null;
+      if (drainLine) Promise.resolve(logToGroup(drainLine)).catch((e) => note(`drain: logging group refused the line — ${e?.message ?? e}`));
     }
     if (now - d.lastLog < RESTART_DRAIN_LOG_MS) return;
     d.lastLog = now;
@@ -711,6 +715,15 @@ export function createSpine({
     timed('config', null, () => maybeApplyConfigChange({ mayRestart: false }));
     await timed('refresh', null, () => refreshConfig?.());
     const ev = built ?? identity.build(msg);   // built at arrival, to find the message's lane
+    // A TEAM TOPIC IS A VIEW, NOT A CONVERSATION (operator 2026-11-22): a chat that is a member of a chatbox's
+    // room goes into that room ONLY, before anything can register, fork, record or route it as a conversation of
+    // its own. Membership wins over any old entry it has. Only a person's line goes in: our own echo, a node's
+    // signed line and a reaction are dropped here, they have no conversation to belong to.
+    const views = roomRelay?.viewOf ? await timed('view', ev, () => roomRelay.viewOf(ev)) : [];
+    if (views.length) {
+      if (ev.recorded || ev.fromNode != null || ev.isReaction || kindOf(ev) === 'echo') { note(`view: ${guardChannel(ev)} — ${ev.isReaction ? 'a reaction' : 'a node\'s own line'} in a team topic; not tunnelled, prompts nobody`); return; }
+      return { turn: roomRelay.view(ev, views, { reenter: handleInbound }) };
+    }
     // A side group's opener names it, its origin and its kind (ev.canary): a node that does not hold
     // that group yet links it before this message is routed (commands.linkSideGroup). No canary → no-op.
     // A Telegram topic made outside /split forks its General chat's conversation (commands.forkTopic).
@@ -1053,15 +1066,17 @@ export function createSpine({
 
     // A SIGNED LINE (our own output, or any node's frame) wakes ONLY a being it EXPLICITLY addresses
     // (@mention/quote of its post) — never a being taken by its mode (operator 2026-10-13 own output,
-    // 2026-10-18 every node). Our own frame never wakes its AUTHOR; our output
-    // with no author wakes nobody. A peer's frame has no author exclusion (another node's instance).
+    // 2026-10-18 every node). Our own frame never wakes its AUTHOR; our framed output with no
+    // author wakes only a being its words address at the start (operator 2026-11-21: a pasted
+    // node line). A peer's frame has no author exclusion (another node's instance).
     // Unaddressed = record-only ('off' still not received); a wake counts toward the loop guard.
     let crossBeingWake = false;
     const echo = kindOf(ev) === 'echo';
     if (echo || ev.fromNode != null) {
       const author = echo && fromThisNode(ev) && ev.fromBeing ? String(ev.fromBeing).toLowerCase() : null;
-      const wakes = (t) => !t.fallthrough && String(gateAs(t, '')).toLowerCase() !== author;
-      const woke = (author || !echo) ? targets.filter(wakes) : [];
+      const wakes = (t) => !t.fallthrough && String(gateAs(t, '')).toLowerCase() !== author
+        && (author || !echo || (ev.fromNode != null && t.mention?.atEStart));
+      const woke = targets.filter(wakes);
       refused = author ? refused.filter(wakes) : [];
       if (!woke.length) {
         if (!echo && !(await gatesOf(targets, { ...ev, backlog: true }, receives)).received) return null;
@@ -1121,8 +1136,8 @@ export function createSpine({
     }
 
     // OUR OWN ECHO: classified PER-BEING above (right after routeOf), before the gate — a
-    // same-being/unsigned own-frame is already returned record-only there, and a cross-being wake
-    // rides on from here as a normal dispatch. The old wholesale `kindOf==='echo'` return lived
+    // same-being own-frame, or an authorless one not addressed at its start, is already returned
+    // record-only there, and a cross-being wake rides on from here as a normal dispatch. The old wholesale `kindOf==='echo'` return lived
     // here; it is gone because it suppressed a DIFFERENT being's wake too (the same-node sibling).
 
     return asking(() => dispatchChat({ ev, gated, channel }));
@@ -1686,7 +1701,7 @@ export function createSpine({
       // `text` on item/completed), so before this the earlier output was simply gone.
       // Fire-and-forget — a token delta must not wait on fs; logStream serializes.
       let streamed = '', working = false;
-      const prose = (partial) => (actions?.partialProse ? actions.partialProse(partial, ev, { quotedId: replyTo }) : partial);
+      const prose = (partial) => (actions?.partialProse ? actions.partialProse(partial, ev, { quotedId: replyTo, being: to }) : partial);
       const show = (partial) => out.update(prose(partial));
       // The emoji train's first tool use or first text: the bubble, with the text so far, replaces the mark.
       const open = (partial) => {
@@ -1724,7 +1739,7 @@ export function createSpine({
       // RAW reply (action lines included) is recorded, so nothing E emitted is ever lost.
       // `quotedId`: the message THIS reply is itself posted as a quote of — the honest premise
       // for the /reply redundancy guard (a /reply at what we already quote is the rogue twin).
-      const parsed = (actions?.parse && surfaced && !turnFailed) ? actions.parse(rawText, ev, { quotedId: replyTo }) : null;
+      const parsed = (actions?.parse && surfaced && !turnFailed) ? actions.parse(rawText, ev, { quotedId: replyTo, being: to }) : null;
       const proseText = parsed ? parsed.prose : rawText;
       const hadActions = !!parsed && (parsed.run.length + parsed.stripped.length) > 0;
       // Action-only: the reply is nothing but action lines AND at least one of them RUNS.
@@ -1897,7 +1912,8 @@ export function createSpine({
     configHash = h;
     if (r.error) {
       note(`config.yaml change REFUSED — the running config stays: ${r.error}`);
-      if (logToGroup) Promise.resolve(logToGroup(`config.yaml change refused, the running config stays: ${r.error}`)).catch((e) => note(`config: logging group refused the line — ${e?.message ?? e}`));
+      const refusedLine = logToGroup ? logLine('config_refused', { error: r.error }) : null;
+      if (refusedLine) Promise.resolve(logToGroup(refusedLine)).catch((e) => note(`config: logging group refused the line — ${e?.message ?? e}`));
       return;
     }
     if (!r.restart?.length) { note(`config.yaml applied without a restart${r.changed?.length ? `: ${r.changed.join(', ')}` : ''}`); return; }

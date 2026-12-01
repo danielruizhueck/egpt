@@ -120,6 +120,16 @@ function _cleanList(v) {
   return (Array.isArray(v) ? v : []).filter((d) => d && typeof d === 'string');
 }
 
+// THE LAUNCH LINE as a hash (the warm pool's configuration guard compares it: a process keeps the argv it was spawned
+// with, so a code change in what the same options build must reach it). Never the argv itself: it is hashed, nothing
+// stored or logged in clear. EXCLUDED, because they legitimately vary without a new process: the session id and which
+// flag carries it (--resume <id> vs --session-id <id>), and model/effort (taken live: warm-cli-session RECONFIGURABLE).
+import { createHash } from 'node:crypto';
+export function launchFingerprint(options = {}) {
+  const { sessionId, newSessionId, model, effort, ...rest } = options;
+  return createHash('sha256').update(JSON.stringify(buildClaudeArgs(rest))).digest('hex').slice(0, 16);
+}
+
 export function buildClaudeArgs(options = {}) {
   const args = [...BASE_ARGS];
 
@@ -304,7 +314,12 @@ export function buildClaudeArgs(options = {}) {
   // --settings is an ADDITIONAL, overriding source that overrides only the keys it
   // names and loads even with --setting-sources '', so it clobbers neither the
   // user's other settings nor the deny rules — the two just share one object.
-  const settings = { cleanupPeriodDays: 3650000 };
+  //
+  // NO IDLE COMPACTION (operator 2026-11-30): Claude Code compacts a long conversation on its own while the session
+  // is idle (`idleCompaction`, default true: shortly before a 1h prompt cache expires, once past ~100k tokens). Compaction
+  // is the spine's (config `compaction:` — ratio, cooling, critical_ratio, its warn and handoff), so the CLI's is off on
+  // every turn, in the same overlay. Its auto-compact at a full window stays: the last resort the spine's ratio precedes.
+  const settings = { cleanupPeriodDays: 3650000, idleCompaction: false };
 
   // Read-only grants — NATIVE deny rules (operator 2026-06-12: use Claude's CLI
   // options, NOT a hand-rolled hook). `permissions.deny` blocks the write-class

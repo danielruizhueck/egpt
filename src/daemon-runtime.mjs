@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as YAML from 'yaml';
 import { liveDaemonPid as defaultLiveDaemonPid, openExclusive, closeExclusive, heldExclusive } from './daemon-singleton.mjs';
 import { raiseSelfToNormal } from './process-priority.mjs';
+import { gitEnv } from './git-env.mjs';
 
 export const RESTART_MIN_MS = 2_000;
 export const RESTART_MAX_MS = 60_000;
@@ -15,8 +16,9 @@ export const REWIND_EXIT_CODE = 44;
 // /standdown: the spine handed the profile to the waiting Session 1 daemon (operator 2026-10-22).
 export const STANDDOWN_EXIT_CODE = 45;
 // /upgrade full: the /upgrade, and then THE DAEMON goes too, so whatever respawns it (the container's
-// keep_running, docker/entrypoint.sh) brings it back on the new code. /upgrade alone renews only the
-// spine: chrome-host, cli-host and this file stay as loaded until the daemon itself restarts.
+// keep_running, docker/entrypoint.sh; the Session 1 task's setup/session1-daemon-launcher.vbs) brings it
+// back on the new code. /upgrade alone renews only the spine: chrome-host, cli-host and this file stay
+// as loaded until the daemon itself restarts.
 export const UPGRADE_FULL_EXIT_CODE = 46;
 // The container's entrypoint, whose keep_running respawns a daemon that exits.
 export const CONTAINER_ENTRYPOINT = '/usr/local/bin/egpt-entrypoint';
@@ -24,6 +26,7 @@ export const CONTAINER_ENTRYPOINT = '/usr/local/bin/egpt-entrypoint';
 export const respawnsOf = (env, platform, exists = nodeExistsSync) => env?.EGPT_DAEMON_RESPAWNS === '1' || (platform === 'linux' && exists(CONTAINER_ENTRYPOINT));
 export const CLEAN_EXIT_CODE = 0;
 const HOLD_LOG_MS = 60_000;   // while a daemon waits for the profile, it says who holds it this often
+const S1_RENEW_HOLD_MS = 60_000;   // Session 0 holds off this long on state/s1.renewing; past it, a relaunch that never came holds nothing
 
 // --- the boot-failure recovery ladder (operator 2026-08-30) ------------------------------
 // THE INCIDENT: ~/bin/egpt is both the production checkout and an agent's working dir. An
@@ -50,6 +53,42 @@ export const NEVER_HEALTHY_ROLLBACK_AT = 6;   // step 3: 3 MORE failures -> roll
 export const LAST_GOOD_UPTIME_MS = 600_000;
 
 const DEFAULT_ROOT = dirname(fileURLToPath(new URL('../egpt-daemon.mjs', import.meta.url)));
+
+// THE ONE WAY a node shells out to its migration runner (setup/migrate.mjs, as a CHILD, so it is the
+// code on disk that runs): the upgrade runs it bare, and the operator's `/<handle> migrate approve|
+// decline|list` runs it with --approve / --decline / --dry-run (src/spine/commands.mjs, wired in boot).
+// Returns the runner's exit code and stdout, and reads the stdout into what the callers need: the
+// pending-elevation ids and command, the PENDING APPROVAL items ({ id, summary, quiet? }), the failed one.
+export function runMigrationsChild({ root = DEFAULT_ROOT, egptHome, args = [], spawnSync = nodeSpawnSync, execPath = process.execPath, env = process.env, log = () => {} }) {
+  const runner = join(root, 'setup', 'migrate.mjs');
+  const r = spawnSync(execPath, [runner, '--egpt-home', egptHome, ...args], { cwd: root, stdio: 'pipe', env: { ...env, EGPT_HOME: egptHome } });
+  const out = (r.stdout?.toString() ?? '') + (r.error ? `\n${r.error.message}` : '');
+  const lines = out.split('\n');
+  for (const ln of lines) if (ln.trim()) log(`  migrate: ${ln.trimEnd()}`);
+  const exitCode = r.status ?? 1;
+  // An id is its number plus slug (0025-everyone-in-a-box); the number is what the operator types.
+  const res = {
+    exitCode,
+    out,
+    pendingIds: lines.map((l) => /^\s+(\d{4})\S*\s+PENDING\s.*\[needs elevation\]/.exec(l)?.[1]).filter(Boolean),
+    command: /from an ADMINISTRATOR shell:\s+(.+)$/m.exec(out)?.[1]?.trim() ?? null,
+    pendingApproval: lines.map((l) => /^\s+(\d{4})\S*\s+PENDING APPROVAL( \(quiet: newer applied\))? - (.*?)(?:\s+\[needs elevation\])?\s*$/.exec(l)).filter(Boolean).map((m) => ({ id: m[1], summary: m[3], ...(m[2] && { quiet: true }) })),
+  };
+  if (![0, 2, 3].includes(exitCode)) {
+    const i = lines.findIndex((l) => /^\s+\d{4}\S*\s+FAILED/.test(l));
+    if (i >= 0) {
+      res.failedId = /(\d{4})/.exec(lines[i])[1];
+      const why = [];
+      for (let j = i + 1; j < lines.length && lines[j].trim(); j++) why.push(lines[j].trim());
+      res.reason = why.join(' ');
+    } else {
+      // The runner refused before running anything (a bad --approve/--decline id, an unreadable ledger).
+      const early = lines.find((l) => l.startsWith('FAILED before any migration ran'));
+      res.reason = early ?? (lines.map((l) => l.trim()).filter(Boolean).slice(-3).join(' ') || `the runner exited ${r.status}`);
+    }
+  }
+  return res;
+}
 // --- the supervision axis is the SESSION (operator 2026-09-11) ----------------------------
 // One daemon per profile PER SESSION: its marker is state/daemon-<s0|s1>.pid. EGPT_SESSION1=1 is
 // set by the Session 1 task's launcher (setup/session1-daemon-launcher.vbs); it also loads the
@@ -151,6 +190,9 @@ export function createDaemonRuntime(opts = {}) {
   const spinePidPath = opts.spinePidPath ?? join(egptHome, 'state', 'spine.pid');
   const runnerLockPath = join(egptHome, 'state', 'runner.lock');
   const s1ClaimPath = join(egptHome, 'state', 's1.claim');
+  // A Session 1 daemon leaving to be relaunched (/upgrade full) writes the time here while it still holds
+  // s1.claim; the relaunched one removes it once it holds the claim again.
+  const s1RenewPath = join(egptHome, 'state', 's1.renewing');
   const ingestDir = join(egptHome, 'state', 'ingest');
   // WHICH SESSION THIS DAEMON SUPERVISES (see the SESSION1_ENV block above). s1 = the logon session.
   const session1 = opts.session1 ?? isSession1(processObj.env);
@@ -160,8 +202,9 @@ export function createDaemonRuntime(opts = {}) {
   const cliHost = createCliHost ? createCliHost({ log }) : null;
   // Does anything bring this daemon back when it exits? Only then may /upgrade full end it. The
   // container's entrypoint does (EGPT_DAEMON_RESPAWNS=1, or the entrypoint on disk for images built
-  // before it exported that); a Windows service or task is not assumed to. A process shared by
-  // several profiles (startProfileDaemons) never ends for one of them.
+  // before it exported that), and the Session 1 task's launcher (EGPT_DAEMON_RESPAWNS=1); the Session 0
+  // service is not assumed to. A process shared by several profiles (startProfileDaemons) never ends
+  // for one of them.
   const daemonRespawns = opts.daemonRespawns
     ?? respawnsOf(processObj.env, platform, existsSync);
   const sharedProcess = opts.sharedProcess ?? false;
@@ -472,8 +515,10 @@ export function createDaemonRuntime(opts = {}) {
   // you didn't show updates"): the outcome joins the sidecar the going-down spine wrote, and boot.mjs's
   // read-back says it after the shas ("— /upgrade: already up to date"). No sidecar (the spine could
   // not write one): the daemon log is all there is. The ladder's own note overwrites it (force).
-  function addOutcome(outcome) {
-    try { writeFileSync(restartAnnouncePath, JSON.stringify({ ...JSON.parse(readFileSync(restartAnnouncePath, 'utf8')), outcome })); }
+  // `note` is the ⚠️ paragraph under it (boot.mjs: sc.note, to the admin chat AND log_to_group): the loud half of a
+  // migration that needs the operator.
+  function addOutcome(outcome, note = null) {
+    try { writeFileSync(restartAnnouncePath, JSON.stringify({ ...JSON.parse(readFileSync(restartAnnouncePath, 'utf8')), outcome, ...(note && { note }) })); }
     catch { /* best-effort */ }
   }
   function appendOutcome(more) {
@@ -481,6 +526,16 @@ export function createDaemonRuntime(opts = {}) {
     try { was = JSON.parse(readFileSync(restartAnnouncePath, 'utf8')).outcome ?? ''; } catch { /* no sidecar */ }
     addOutcome(was ? `${was}, ${more}` : more);
   }
+
+  // EVERY node runs its pending migrations when it upgrades (operator 2026-11-20: "all nodes, not
+  // only peer, should run migrations"). setup/migrate.mjs is the one runner, run here as a CHILD so
+  // it is the code just pulled that runs, once the pull and npm install are done and BEFORE the
+  // respawn; never at boot (a broken migration there would be a crash loop). Its exit code is the
+  // contract (0 current, 1 failed/refused, 2 pending elevation, 3 pending approval) and its stdout names the rest.
+  const runPendingMigrations = () => {
+    log(`running pending migrations (${join(root, 'setup', 'migrate.mjs')})`);
+    return runMigrationsChild({ root, egptHome, spawnSync, execPath: processObj.execPath ?? process.execPath, env: processObj.env, log });
+  };
 
   async function runUpgrade() {
     const before = gitVersion(root).sha;
@@ -490,10 +545,11 @@ export function createDaemonRuntime(opts = {}) {
       const why = gitWhy(pull).replace(/^: /, '') || `exit ${pull.status}`;
       log(`git pull failed (${why}); continuing with current code`);
       addOutcome(`git pull failed (${why}), still on ${before}`);
-      return false;
+      return { pulled: false, migrations: null };
     }
     const after = gitVersion(root);
     let outcome;
+    let npmOk = true;
     if (after.sha !== before) {
       log(`pulled ${before} -> ${after.sha} — running npm install`);
       const n = Number(gitOut(git(['rev-list', '--count', `${before}..${after.sha}`])));
@@ -501,15 +557,42 @@ export function createDaemonRuntime(opts = {}) {
       if (r.status !== 0) {
         log(`npm install exited ${r.status}${r.error ? `: ${r.error.message}` : ''}; continuing with current deps`);
       }
-      outcome = `pulled ${n} commit${n === 1 ? '' : 's'}, npm install ${r.status === 0 ? 'ok' : `exited ${r.status}`}`;
+      npmOk = r.status === 0;
+      outcome = `pulled ${n} commit${n === 1 ? '' : 's'}, npm install ${npmOk ? 'ok' : `exited ${r.status}`}`;
     } else {
       log(`already up to date at ${after.sha} (${after.tag}, branch ${after.branch}) — rebuilding dist anyway`);
       outcome = 'already up to date';
     }
     if (!(await buildExtension(root))) outcome += ', build:ext failed';
-    addOutcome(outcome);
+    // Silent when nothing is pending. Pending elevation continues; a FAILED one still respawns the new
+    // code (setup/upgrade.ps1's rule: the deploy landed, the chain stopped) and says so loudly. The
+    // returned `migrations` is the seam for the upgrade monitor / rollback.
+    let migrations = null;
+    let note = null;
+    if (!npmOk) outcome += ', migrations skipped';
+    else {
+      migrations = runPendingMigrations();
+      if (migrations.exitCode === 2) {
+        const ids = migrations.pendingIds;
+        outcome += ', migrations pending elevation';
+        note = `migration${ids.length === 1 ? '' : 's'} ${ids.join(', ')} need${ids.length === 1 ? 's' : ''} elevation and did not run; from an administrator shell: ${migrations.command ?? `node setup/migrate.mjs --egpt-home ${egptHome}`}`;
+      } else if (migrations.exitCode !== 0 && migrations.exitCode !== 3) {
+        outcome += migrations.failedId ? `, migration ${migrations.failedId} FAILED` : ', migrations FAILED';
+        note = `MIGRATION FAILED${migrations.failedId ? ` ${migrations.failedId}` : ''}: ${migrations.reason} — the new code is running, the node is NOT migrated and the chain stopped there; fix it and run: node setup/migrate.mjs --egpt-home ${egptHome}`;
+      }
+      // One line each on the same note: what this node's operator must say yes or no to (the runner
+      // reports them whatever else it exited with). Not applied, not recorded; the chat command
+      // /<handle> migrate approve|decline <id> (src/spine/commands.mjs) settles each without a shell.
+      const asks = (migrations.pendingApproval ?? []).filter((a) => !a.quiet);   // quiet ones are asked for, never posted
+      if (asks.length) {
+        outcome += `, ${asks.length} migration${asks.length === 1 ? '' : 's'} pending approval`;
+        const lines = asks.map(({ id, summary }) => `migration ${id} needs your approval: ${summary} — /<handle> migrate approve ${id}  or  /<handle> migrate decline ${id}  (shell: node setup/migrate.mjs --approve ${id} | --decline ${id})`);
+        note = [note, ...lines].filter(Boolean).join('\n');
+      }
+    }
+    addOutcome(outcome, note);
     log(`upgrade complete — now at ${after.sha} (${after.tag}, branch ${after.branch})`);
-    return true;
+    return { pulled: true, migrations };
   }
 
   // The ref comes from the sidecar when the SPINE asked for the rewind (/rewind <ref> →
@@ -553,7 +636,7 @@ export function createDaemonRuntime(opts = {}) {
     return true;
   }
 
-  const git = (args, extra = {}) => spawnSync('git', args, { cwd: root, stdio: 'pipe', ...extra });
+  const git = (args, extra = {}) => spawnSync('git', args, { cwd: root, stdio: 'pipe', env: gitEnv(), ...extra });
   const gitOut = (r) => (r.stdout?.toString() ?? '').trim();
   const gitWhy = (r) => {
     if (r.error) return `: ${r.error.message}`;
@@ -733,11 +816,16 @@ export function createDaemonRuntime(opts = {}) {
   // only), then any other live spine, then the lock — taken last, so it is only held with a spine.
   function blocker() {
     if (!session1 && lockHeld(s1ClaimPath)) return { why: 'the Session 1 daemon holds state/s1.claim' };
+    if (!session1 && s1Renewing()) return { why: 'the Session 1 daemon is renewing (state/s1.renewing)' };
     const holder = livePidIn(spinePidPath);
     if (holder && holder !== lastChildPid) return { why: `spine pid ${holder} holds the profile`, holder };
     if (!runnerLock) runnerLock = tryLock(runnerLockPath);
     if (!runnerLock) return { why: 'another daemon holds state/runner.lock' };
     return null;
+  }
+
+  function s1Renewing() {
+    try { return now() - Number(readFileSync(s1RenewPath, 'utf8')) < S1_RENEW_HOLD_MS; } catch { return false; }
   }
 
   // No spine for now: let go of the lock, end the sessions no other daemon can adopt, and ask the
@@ -901,6 +989,10 @@ export function createDaemonRuntime(opts = {}) {
         if (daemonRespawns && !sharedProcess) {
           appendOutcome('daemon renewed');
           log('/upgrade full — the daemon exits now; its supervisor respawns it on the new code');
+          if (session1) {
+            try { writeFileSync(s1RenewPath, String(now())); }
+            catch (e) { log(`could not write ${s1RenewPath} (${e.message}) — the Session 0 daemon may take the profile until the relaunched daemon asks for it back`); }
+          }
           stopAll();
           cliHost?.endAll('/upgrade full: the daemon renews');
           chromeHost?.closeAll?.('/upgrade full: the daemon renews');
@@ -1029,6 +1121,7 @@ export function createDaemonRuntime(opts = {}) {
         processObj.exit(0);
         return false;
       }
+      try { unlinkSync(s1RenewPath); } catch { /* not renewing */ }
     }
     return true;
   }

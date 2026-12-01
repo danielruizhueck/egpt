@@ -82,6 +82,19 @@ chat itself. `/send` in a topic copies to General; `/end` closes the topic.
 Turning Topics on makes a basic group a supergroup with a new id; the
 conversation (folder, threads, settings, a `closed_chats` rule) follows it.
 
+`/<handle> msg <chat> <text>` (anyone, a being's own line too; never from a chatbox) posts `<text>` into another chat of
+this node as that being, exactly as written: no persona stamp, no signature (so a
+bot that answers only lines starting with its name, like "sol", sees the name first).
+It still goes out through the bridge and is logged in that chat's transcript as the
+being's line. It answers `sent to <chat>`. `<chat>` is the
+first word, or a "quoted name"; it matches names, slugs and `Group/topic`, ignoring
+case and accents, and sends only when exactly one chat matches (otherwise the
+matches are listed). The text is the rest of the message, line breaks kept. The
+operator's own typed line may reach any chat or topic of the node; anyone else's, and
+a being's own line (it arrives on the node's account, so it cannot be told from the
+operator's), only a chat where the being already answers. Chatbox visitors, a
+being's own chat and the chat itself never are. `msg: false` in config.yaml turns it off.
+
 ```text
 /<handle> status                               compact node health (fenced yaml):
                                                git sha + subject, pid, uptime,
@@ -137,8 +150,9 @@ conversation (folder, threads, settings, a `closed_chats` rule) follows it.
                                                then respawn; `full` also ends the
                                                daemon (its Chromes and sessions)
                                                for its supervisor to respawn it:
-                                               the container does, a Windows
-                                               service is not assumed to
+                                               the container and the Session 1
+                                               task do, the Session 0 service
+                                               is not assumed to
                                                (the node also notices new commits
                                                itself and, by default, runs this
                                                `full` form at a quiet moment when
@@ -150,6 +164,16 @@ conversation (folder, threads, settings, a `closed_chats` rule) follows it.
                                                restarts Beeper (eGPT stays up),
                                                one result line in log_to_group;
                                                else the one-line Beeper state
+/<handle> migrate [approve|decline <id[,id]>]  operator only: the node's yes or no
+                                               to the migrations that change your
+                                               config; bare lists pending,
+                                               approved, declined (see
+                                               "Migrations that ask" below)
+/<handle> secret [name | confirm <code>]       operator only: a temporary link to
+                                               the secrets page (see "Secrets
+                                               page" below); with a name it opens
+                                               on that secret; confirm <code>
+                                               activates it from the page's code
 /<handle> browser [<profile> [new]] [keep]     this chat's browser, opened on its
                                                own screen (its profile: the one
                                                it was put on, else shared; a
@@ -178,6 +202,11 @@ conversation (folder, threads, settings, a `closed_chats` rule) follows it.
                                                below)
 /<handle> super <message>                      a turn of this chat's superintendent
                                                S, answered here (see below)
+/<handle> msg <chat> <text>                    post <text> as written, as this being,
+                                               into another chat (any chat from the
+                                               operator's line; else one it answers
+                                               in; anyone but chatbox; see the paragraph
+                                               under /split; msg: false = off)
 /<handle> side <prompt>                        ONE turn of the chat's being, in the
                                                chat's own thread, answered in the
                                                chat's SI+ side group (made as
@@ -269,7 +298,12 @@ context. Two halves, and the reply tells you which is which:
   room template, overwriting what is there. That is how an edited card
   (`10-actions.md` learning a new limb) reaches a conversation seeded months
   ago. Your own hand-edits inside `directives/` are overwritten; the source is
-  the template, these are consult copies.
+  the template, these are consult copies. Two safety valves, on every turn and
+  not only on refresh: the replaced file is first kept as
+  `directives/.bak/<name>.<timestamp>`, and a `directives/<name>.local` (any
+  content, even empty) opts that card out for this room — `<name>` is then
+  never overwritten, backed up or refreshed (this is the on-disk copy only; the
+  feed the being receives in context is unchanged).
 - **In context, on the next turn** — the being's identity feed goes back into
   the thread it is already running, as the next message's preamble. It cannot
   land sooner: an idle CLI session has nothing to push a message into. The
@@ -390,6 +424,97 @@ adds nobody, so only an owner's quote of its post does; the command reads neithe
 config-schema `agents` (THE SUPERINTENDENT); personality
 `config/agents/identities/super.md`.
 
+### Migrations that ask — `/<handle> migrate`
+
+Every upgrade runs the node's pending migrations (`setup/migrate.mjs`). Most are
+tied to the code (a renamed key, a card text) and just run. A migration that
+changes YOUR choices (which beings exist, their model, mode or access, grants,
+compaction ratios, the admin channel) declares `approval = true` and does not run
+until you say so. After an upgrade, the back-up message carries one line per
+such migration: its summary and the two commands. Nothing is recorded until you
+answer. One you leave unapproved goes quiet once a newer migration is applied: it is
+not posted after upgrades, only listed (marked quiet) by `/<handle> migrate`, and
+you can still approve it later.
+
+```
+/<handle> migrate                       pending approval, approved, declined, and what runs next upgrade
+/<handle> migrate approve 0025          apply it now (and anything else pending that is not waiting for you)
+/<handle> migrate decline 0025,0028     recorded as declined, never proposed again (to just not be asked, leave it unapproved)
+```
+
+Operator only. The same on a shell: `node setup/migrate.mjs --approve 0025` /
+`--decline 0025,0028,0029` (exit 3 = only approvals are left; 2 = elevation is
+left too). The ledger (`state/migrations-applied.json`) is never hand-edited.
+Only migrations that ask can be declined; a code-shape one cannot, because the code
+depends on it. An unknown id or one already recorded is refused and nothing runs.
+An independent node that keeps its own config does not decline the ones that
+rewrite it: it leaves them unapproved, and once newer migrations are applied they
+go quiet (runner exit 0, not in the back-up message, listed by `/<handle> migrate`).
+
+### Secrets page — `/<handle> secret [name]`
+
+Manage the node's secrets (bot token, GitHub token, …) and your team's from a
+browser, without a shell. Operator only. Nothing to configure: like a browser
+screen's link, it is a temporary public address (a random
+`*.trycloudflare.com`, through cloudflared) that exists only while the session
+does. The command answers in the chat where you typed it, and only there, with
+`https://<random>.trycloudflare.com/secret/<token>` (with a name: it opens on
+that secret).
+
+- **The link serves only the secrets page.** cloudflared is pointed at a
+  dedicated listener on 127.0.0.1 that answers `/secret/<token>/…` and 404 to
+  everything else: not ayde, not the chatbox, nothing else of the http limb.
+- **It lives as long as the session:** 15 minutes, as many saves as you like.
+  The tunnel opens with the first session and closes when the last one expires
+  or is ended (**End session** on the page); no session, no tunnel. cloudflared
+  is fetched once into `~/.egpt/bin` (a pinned release, linux-amd64 or
+  windows-amd64, its SHA-256 checked before it is written).
+- **Opening the link is not enough:** the first browser to press Open owns the
+  session (cookie HttpOnly, Secure, SameSite=Strict) and the page then shows a
+  one-time 8-digit code, "waiting for confirmation in chat". The page accepts
+  nothing until you type `/<handle> secret confirm <code>` in the same chat,
+  as the same person who ran `secret`. Five wrong codes end the session. If
+  someone else opened your link first, you cannot see the code: ask for a new
+  link. The log channel gets a `secret_opened` line when it is confirmed.
+  Wrong-token requests are logged and rate-limited (20 a minute).
+- **`limbs.http.public_url` (optional):** your own site instead of the tunnel.
+  With it (`public_url: https://example.org`, and the http limb on) the link is
+  `<public_url>/ayde/secret/<token>`, served by the http limb behind your proxy
+  (`<ayde.path>`, default `/ayde`); the claim and confirmation are the same. Unset
+  (the default): the tunnel.
+
+The page has `secret` (a password), `name` and `value`, the list of names (plain
+or locked, last change) and the history of the selected one.
+
+- **Save without a password:** the value is stored as is, and the node can use it
+  (`readSecret` finds it, e.g. `telegram-main.token`).
+- **Save with a password:** your browser locks the value (PBKDF2-SHA256 600000
+  rounds, AES-256-GCM) before sending; the node stores only
+  `enc:v1:<salt>:<iv>:<ciphertext>` and never sees the password. The node cannot
+  use a locked secret (a limb that reads it refuses it as `encrypted`); only
+  people with the password can read it. Lose the password and the value is gone.
+- **Open a locked one:** the page shows the garbled value and asks for the
+  password; type it and submit to decrypt (a wrong one says "wrong password").
+  Edit it, change the name or the password, and save again.
+- **History is metadata, not values:** each save records who wrote the replaced
+  value and who replaced it, when, plain or locked, and a short fingerprint (8
+  hex of its SHA-256). An old plain value is never kept; an old locked one is,
+  as its ciphertext (only its password opens it). **Forget history** deletes a
+  secret's entries.
+- **Rename:** change the name and save; the value, its history and its meta move.
+
+Each save, rename or forget posts one `secret_changed` line to the log channel
+(name, action, who, plain, encrypted or history; never the value). Names: letters,
+digits, `.`, `_`, `-` (up to 100); values up to 64 KB.
+
+Where it lives: `secrets/managed/` (values, `.meta.json`, `.history/<name>/<stamp>`),
+apart from the node's own token files (`shell.token`, `telegram-*.token`, …): the
+page does not list, read or overwrite them, and refuses a name that is a file in
+`secrets/`. On Windows the folder and its files are locked to your user and SYSTEM
+(inheritance off), so a sandboxed being's account cannot read them. A node that
+ran an early build of this page: delete `secrets/.history` and `secrets/.meta.json`
+(they held plaintext history) and save the values again.
+
 ### `/<handle> browser refresh [group] [url]` — sign in yourself
 
 Some sites refuse eGPT's browser because it is automated: Google says "This
@@ -490,6 +615,34 @@ On the machine itself, or with the node down: `setup\chrome-signin.cmd [profile]
 profile, opens the same normal window, and prints the steps. It does not keep
 eGPT off the profile, so prefer the command while the node runs.
 
+### Remote beings — a being on another node uses a browser here
+
+A being on another node (ekg on node kg) can drive a chat's browser on this one
+over ssh. Here, in `config.yaml`:
+
+```yaml
+remote_beings:
+  ekg:                       # the name the audit line shows: "via remote ekg"
+    being: egpt              # the local being it stands in for
+    surface: telegram        # and the chat whose browser group it gets
+    slug: An
+    token_file: secrets/remote-beings/ekg.token   # relative to EGPT_HOME; 32+ chars
+```
+
+The token file holds a secret you make (32 or more characters). On the remote
+node: forward this node's console port with `ssh -L <port>:localhost:<shell.port>`,
+and run the being's scripts with `EGPT_SPINE_PORT=<the forwarded port>`,
+`EGPT_BEING_TOKEN=<the same secret>` and `EGPT_CDP=<its own
+src/tools/being-cdp.mjs>`. It answers the same nonce challenge a boxed being
+does, so the secret never crosses the wire.
+
+It is always served as BOXED: the CDP filter and the group's `uploads` rule
+apply, whatever the remote being is (`privileged_browser` on that chat still
+lifts the filter). The log says `via remote ekg` on each request. The config and
+the token file are read fresh on every handshake: remove the entry, or the file,
+and it stops, no restart. An entry missing a field, or with an unreadable or
+short token, is skipped.
+
 ---
 
 ## 2. Config (`~/.egpt/config/config.yaml`)
@@ -514,7 +667,8 @@ default; commented blocks are optional overrides.
 | `turn_timeout_ms` | Opt-in per-turn timeout (ms): a turn running longer fails and its session is evicted. 0/absent = no limit (default). |
 | `auto_update` | Keeping eGPT itself current. `egpt:` `auto-full` (default), `auto`, `manual` or `none`: at boot and every 6 h the node fetches its checkout's upstream and, with new commits, posts ONE line per upstream sha to `log_to_group` (`⬆ nu · eGPT 3 new commits on main (b14257d3 → 1a2b3c4d): … — send /n upgrade full`). `auto-full` is `auto`, unless necessary: at the next quiet moment (turns in flight finish first, a Beeper update under way finishes first) it runs plain `/upgrade`, and `/upgrade full` only when a file the daemon loads changed (its import graph from `egpt-daemon.mjs`, the `setup/` scripts it names, `package*.json`); where nothing respawns the daemon it runs plain `/upgrade` and posts that `/upgrade full` is still needed by hand. `auto` always runs plain `/upgrade` (spine only, the daemon and its Chromes stay). Both: once per upstream sha, so a pull that leaves the checkout behind never loops the node; `manual` only notices; `none` does nothing (the off switch). A checkout ahead of its upstream (diverged), without one, or on a detached HEAD never upgrades by itself. `ask_on_boot:` `true` (default) or `false`: when eGPT commits and/or a Beeper update are pending at boot, one line after `✅ egpt back up!` says what and the command for each (`⬆ pending: eGPT 3 commits (b14257d3 → 1a2b3c4d) — /n upgrade full · Beeper 4.3.229 → 4.3.334 — /n update beeper. Apply now?`); under `auto-full` / `auto` it says they apply at the next quiet moment instead. Beeper's own method stays in `limbs.beeper.auto_update.<os>.method`. Read at each look: an edit needs no restart. |
 | `log_to_group` / `admin_channel` | Two chats of the node's own (a name, short room id or `tg:<chat>[/<topic>]`; README quickstart C). `log_to_group` (eGPT Logs): one metadata-only line per command, the lifecycle lines, and the log-type notices: compaction and a public being's error (operator An, 2026-11-20: "please put eGPT Logs in its channel, so eGPT Admin stays clean"). `admin_channel` (eGPT Admin): `/browser`'s CONTROL link, the captcha notice and a `silent:` heartbeat's output; also the log-type notices while `log_to_group` is unset. |
-| `compaction` | After a quiet `cooling_ms`, if the warm session grew past `ratio` of the context window, native-`/compact` it in place (transcript.md keeps the full record). A compact that SUCCEEDS then arms the identity re-feed, exactly as `/agents refresh` does, so the being gets its identity back on its next turn — `/compact` rewrites the context, and the kickoff feed can be summarised out of it. A compact that fails arms nothing. The pre-compaction warning and the "compacted" notice go to `log_to_group` (eGPT Logs), or to `admin_channel` when that is unset (see the row above). |
+| `remote_beings` | Beings on other nodes that may use a chat's browser here, over an ssh forward of the console port: `<name>: { being, surface, slug, token_file }`, the token (32+ chars) relative to `EGPT_HOME`. Always boxed (filtered); read fresh per handshake, so removing an entry stops it. Absent = none. See "Remote beings" in §1. |
+| `compaction` | After a quiet `cooling` (a duration like `3h`, default 2m; legacy `cooling_ms` still read), if the warm session grew past `ratio` of the context window (a share `0.2`/`"20%"` or tokens `"400k"`; the same for `critical_ratio` and `warn_gap`; haiku, sonnet and opus are 1M), optionally warning `alert_before` ahead of it (`compaction_alert_notice`; unset = no alert, none when `alert_before` >= `cooling`). Every key works at three tiers: the node block, `agents.<being>.conversation_defaults.compaction`, a conversation's own `compaction:`. Native-`/compact` it in place, native-`/compact` it in place (transcript.md keeps the full record). A compact that SUCCEEDS then arms the identity re-feed, exactly as `/agents refresh` does, so the being gets its identity back on its next turn — `/compact` rewrites the context, and the kickoff feed can be summarised out of it. A compact that fails arms nothing. The pre-compaction warning and the "compacted" notice go to `log_to_group` (eGPT Logs), or to `admin_channel` when that is unset (see the row above). |
 | `heartbeats` | Declarative timers — see §3. |
 | `transcription_service` | Voice-note transcription — see §4. |
 
@@ -543,8 +697,62 @@ with a link (a Telegram topic) answers `/split` with its link.
 | `split.opener` | `{group}` the original chat's name, `{handle}` the handle the command was typed to | `Fork of {group}` → `Fork of Familia` |
 | `send.origin_template` | `{group}` the side group's name | `↪ from {group}: ` → `↪ from SI+Familia-viaje: ` |
 | `compaction.handoff_prompt`, `compaction.welcome` | `{agent}` the being's handle, `{YYMMDD-HHMM}` the local time of the warning | `handoffs/{agent}.{YYMMDD-HHMM}.md` → `handoffs/e.261021-2030.md` |
+| `compaction_alert_notice` | `{agent}` the being's handle, `{chat}` the conversation's name, `{in}` time left, `{percent}` how full | `compaction in {in}` → `compaction in 10m` |
 | `compaction_warn_notice` | `{agent}` the being's handle, `{percent}` how full the conversation is, `{path}` the handoff file | `{agent} at {percent}%` → `e at 18%` |
 | `heartbeats.<name>.post` | `{stdout}` the command's output, trimmed | `the prime is {stdout}` → `the prime is 1637` |
+
+### System messages (`system_messages`, `language`)
+
+Every line the node posts to its log channel (`log_to_group`, else `admin_channel`) is a
+template in the `system_messages:` block, one key per kind. Unset, a key gives the text of the
+`language` pack, else English (en_US), which is today's text exactly (the defaults below live in
+`config/locales/en_US.yaml`); a blank string (`""`) means that line is not posted; `{placeholders}` are filled as
+above, and the node's name is `{node}`. A line built from many optional parts is templated by
+its frame, the assembled body being `{details}`. The pre-compaction bodies stay the top-level
+`compaction_warn_notice` / `compaction_alert_notice`; their frame is `compaction_frame`. The
+lifecycle lines (`going_down`, `started`, `back_up`, `pending_updates`) also go to the announce
+chat: one template shapes both, and blanking it posts to neither. The daemon posts nothing
+itself; its outcome and note arrive inside `back_up`'s `{details}`.
+
+`language: es_VE` picks the pack `config/locales/es_VE.yaml` (shipped with the repo; `en_US` and `es_VE`):
+Latin-American Spanish, same placeholders as English. Unset = `en_US`. An unknown language refuses
+the config (`config_refused`, the running config stays). Both keys are hot. The lines are rendered
+with the node config; a per-conversation `language` is not wired yet.
+
+```yaml
+system_messages:
+  command_audit: "{sender}: {command} ({chat}){details}"
+  lag_probe: ""        # no lag lines
+```
+
+| Key | Default | Variables |
+|---|---|---|
+| `command_audit` | `{command} in {chat} by {sender}{details}` | `{command}` the command, `/name`, or `alias 'x' → /name`; never its arguments, `{chat}` the conversation it was typed in, `{sender}` who typed it, `{outcome}` what a silent handler reports (/end); may be empty, `{details}` ' → {outcome}', or empty |
+| `going_down` | `↻ {kind}… (pid {pid})` | `{kind}` the lifecycle command: /restart, /upgrade, /upgrade full, /rewind, /standdown, `{pid}` the process that is going down |
+| `started` | `✅ egpt started ({sha}) pid {pid}{details}` | `{sha}` the commit the node came up on, `{pid}` the new process, `{subject}` the commit's subject line, `{details}` blank line + {subject}, or empty |
+| `back_up` | `✅ egpt back up! ({head}) {pids}{details}` | `{head}` the commit, or 'old → new' when it changed, `{pids}` 'pid N', or 'pid old → new', `{kind}` the lifecycle command that led here; may be empty, `{outcome}` what /upgrade or /rewind did, from the daemon; may be empty, `{note}` the daemon's ⚠️ paragraph (a recovery, a migration that needs the operator); may be empty, `{subject}` the commit's subject line, `{details}` ' — {kind}: {outcome}', then the ⚠️ {note} paragraph, then the {subject} paragraph; each only when present |
+| `pending_updates` | `⬆ pending: {details}{ask}` | `{details}` what is pending, joined with " · ", `{ask}` '. Apply now?' when a human still has to type something, else empty |
+| `egpt_update_notice` | `⬆ {node} · {details}` | `{node}` this node's name (node_name), `{details}` eGPT N new commits on <branch> (from → to): <subjects> — what happens next |
+| `egpt_update_stuck` | `⬆ {node} · {details}` | `{node}` this node's name (node_name), `{details}` why the daemon cannot be renewed automatically |
+| `beeper_update_notice` | `⬆ {node} · {details}` | `{node}` this node's name (node_name), `{details}` Beeper <version> downloaded (running …) — what happens next |
+| `beeper_update_start` | `🔄 {node} · Beeper {from} → {to} · restarting for update… {marker}` | `{node}` this node's name (node_name), `{from}` the version before, `{to}` the version after, `{marker}` the tag the result line replaces this one by; keep it in the template, else the result is posted as a new line |
+| `beeper_update_result` | `🔄 {node} · Beeper {from} → {to}{details}` | `{node}` this node's name (node_name), `{from}` the version before, `{to}` the version after, `{details}` ' · restarted in N s · <connection> ✓ …', or ' · FAILED at <step>: <why>' … |
+| `beeper_update_refused` | `{node} · {details}` | `{node}` this node's name (node_name), `{details}` why an automatic Beeper update did not start |
+| `beeper_connection_gone` | `{node} · ⚠ Beeper connection '{connection}' has answered on no port for {minutes} min — no install answers its token (Beeper not running, a service that can no longer log on, or a revoked token)` | `{node}` this node's name (node_name), `{connection}` the connection name, `{minutes}` how long it has been silent |
+| `beeper_connection_back` | `{node} · ✓ Beeper connection '{connection}' answers again ({url})` | `{node}` this node's name (node_name), `{connection}` the connection name, `{url}` where it answers |
+| `media_flood` | `{node} · {details}` | `{node}` this node's name (node_name), `{details}` the new-chat burst notice |
+| `send_rate_guard` | `{node} · send-rate guard paused {chat} — {why}` | `{node}` this node's name (node_name), `{chat}` the chat that was paused, `{why}` what tripped the guard |
+| `lag_probe` | `{node} · {details}` | `{node}` this node's name (node_name), `{details}` the lag / recovered / sleep report |
+| `undelivered` | `{node} · ⚠ {what}{being} not delivered to {title}{chat} — {reason}` | `{node}` this node's name (node_name), `{what}` opener, reply, limb …, `{being}` ' (handle)' of the being sending, or empty, `{title}` '"name" ' of the chat when it has one, or empty, `{chat}` the chat's id, `{reason}` why it was not delivered |
+| `secret_changed` | `🔐 {node} · secret {name} {action} by {who} ({kind})` | `{node}`, `{name}` the secret (old → new for a rename; never its value), `{action}` created, changed, renamed or forgot history, `{who}`, `{kind}` plain, encrypted or history |
+| `secret_opened` | `🔐 {node} · secrets page opened by {who}'s link` | `{node}`, `{who}` whose link was confirmed in chat |
+| `public_error` | `{being} in {chat}: {text}` | `{being}` the public being, `{chat}` the chat, `{text}` the error line that would have gone to the chat |
+| `drain_waiting` | `{node} · restart waiting {elapsed} for {details}. Send /restart force to proceed.` | `{node}` this node's name (node_name), `{elapsed}` how long the restart has waited, `{details}` the turns and background work it waits for |
+| `config_refused` | `{node} · config.yaml change refused, the running config stays: {error}` | `{node}` this node's name (node_name), `{error}` why the new config.yaml was refused |
+| `background_unanswered` | `{node} · {being} in {chat}: background task(s) {what} running {elapsed}, the being did not answer whether they are still needed.` | `{node}` this node's name (node_name), `{being}` the being's name, `{chat}` the conversation, `{what}` the background work, `{elapsed}` how long it has run |
+| `login_captcha` | `login {site}: a CAPTCHA is blocking sign-in — solve it in the brain Chrome, then re-run /login {site}. (screenshot {bytes}B captured; image delivery pending)` | `{site}` the site, `{bytes}` the screenshot size |
+| `compacted` | `🗜️ {who}{where} compacted its context{was}. The full history stays in its transcript.md.` | `{node}` this node's name (node_name), `{label}` the being's display name, `{chat}` the conversation; may be empty, `{tokens}` the size it was decided at, in tokens; may be empty, `{who}` '{node} · {label}', or {label} alone, `{where}` ' in {chat}', or empty, `{was}` ' (was Nk tokens)', or empty |
+| `compaction_frame` | `🗜️ {who}{where}: {text}` | `{node}` this node's name (node_name), `{label}` the being's display name, `{chat}` the conversation; may be empty, `{who}` '{node} · {label}', or {label} alone, `{where}` ' in {chat}', or empty, `{text}` compaction_warn_notice / compaction_alert_notice, already filled |
 
 ### Chatboxes (`limbs.http`)
 
@@ -559,7 +767,7 @@ limbs:
     chatboxes: [ contoso_marketer, contoso_soporte ]   # each one a top-level block below
 
 contoso_marketer:
-  url: contoso                 # the id in the URL (/chat/contoso/widget.js) and the chat ids (http:contoso-<sid>)
+  client_name: contoso         # optional, default the block's name; the id in the URL (/chat/contoso/widget.js) and the chat ids (http:contoso-<sid>)
   being: asesor
   seed: seeds/contoso
   title: "🐶 Agente Contoso SI"
@@ -569,17 +777,28 @@ contoso_marketer:
   label: Marketer — website
 
 contoso_soporte:
-  url: democlient
+  client_name: democlient
   being: soporte
   identity: required
 ```
+
+A chatbox's **team topic** (`team_group`) is a view of the visitor's conversation,
+not a conversation of its own: it has no `conversations.yaml` entry, no folder and
+no transcript. A line typed in it enters the visitor's conversation once (one
+record in its transcript, shown in the widget) and wakes the chatbox's being there,
+in the visitor's folder; the being's reply goes to the widget and the topic. A
+`/<handle> …` command typed there by an allowed user runs in the visitor's
+conversation. A topic of an older version keeps its entry and folder, unused and
+unwritten: delete them by hand.
 
 A block holds every chatbox key (`config/config-schema.mjs`, `limbs.http`), and
 the limb's own strings (`ended`, the team topic's line on an end; `earlier`, its
 recap's head) are written beside them. A `strings:` map in the block still works;
 a key written beside it wins. `identity` is the mode (`off`, `optional`,
 `required`); its text (the 401's message) goes in `strings: { identity: "…" }`.
-`url` defaults to the block's name. Keep the `url` of a chatbox that is already
+`client_name` defaults to the block's name, so it is normally omitted (`support:` serves
+`/chat/support/`). `url` is its old name and is still read (boot logs a rename hint; if both
+are set, `client_name` wins). Keep the client of a chatbox that is already
 live: its widget's address, its chat ids and its conversation folders all use it.
 
 **The UI is a plugin, not core.** The bubble and the panel, their texts, the
@@ -624,6 +843,25 @@ by default; leaving it off disables opening messages entirely.
 a boot line (`prime_text — the chatbox UI's now …`). Move it to the plugin's
 `skin.yaml` (`prime_text: …`).
 
+`before_line` (off by default): a command the node runs, and waits for, before
+each visitor line reaches the being: a typed line and the `init: prime` opening
+(not a bare init).
+
+```yaml
+contoso_soporte:
+  before_line:
+    command: [/opt/acme/refresh.sh, --only, "{folder}"]   # argv list or one path, no shell; {folder}, {chat_id}, {client} filled
+    timeout_ms: 8000                                      # default 8000; then the command is killed
+    fail_text: "Sorry, I can't read right now. Try again in a moment."
+```
+
+stdin gets one JSON object, `{folder, chat_id, client, claims}` (`claims` is the
+verified identity's, null when unsigned). Exit 0: the line goes on as usual.
+Nonzero exit, a spawn error or the timeout: the being is not invoked, the line is
+recorded only, and the chatbox's being says `fail_text` in that conversation
+(transcript, widget, team topic). The log gets one line with the exit code or
+`timeout` and the first 200 characters of stderr. Restart-only.
+
 ### Places
 
 One chatbox, one conversation per signed user, in several kinds of page. The host
@@ -643,7 +881,7 @@ ignored. What a place looks like (its css, the signed user's strip) is the
 skin's, in `skin.yaml`.
 
 The older form, `limbs.http.clients: { contoso: { … } }`, still works. If both
-name the same `url`, the block wins and boot logs it. A name in `chatboxes` with
+name the same client, the block wins and boot logs it. A name in `chatboxes` with
 no block is logged and skipped. A change to a block takes a `/restart`, as any
 change under `limbs` does.
 
@@ -694,6 +932,21 @@ defaults `"{abrin} · {short_name} · {username}"` and `"{user_type}"`). Else th
 row shows name and username; an anonymous chat is **Visitor** and its first
 line. Chat ids and folder names are in the tooltip. Nobody below root can list
 `conversations/` itself.
+
+`chat_title` also names a signed visitor's conversation folder, with no client
+prefix, as a Telegram group's name names its folder (cut at 255 characters, and
+renamed with its thread kept when a claim changes). With
+`chat_title: "{abrin}-{user_type}-{username}-{short_name}"` the folder is
+`conversations/http/abc-P-jdoe-Jane Doe/`. Two chats that render the same title
+never share a folder: the second takes the tail of its chat id (`abc-3f9a1c`).
+With `unique_title: true` (default false) that chat is refused instead: its line
+gets a 409 `{"error":"title_taken"}`, nothing is saved, and the spine logs the
+holder; a claim change onto a taken title keeps the current folder. Matching
+ignores case. Set it only when the template names a unique claim (e.g.
+`{username}`): two visitors who share a name would lock the second one out.
+The chat id stays `http:<client>-<key>`. An unsigned visitor keeps
+`<client>-<key>`; a conversation made before this is renamed when its signed
+visitor next writes.
 
 **Support line.** Any ayde user who reads a conversation can say a line into its
 live chatbox session (`POST <ayde.path>/say`, `{client, key, text}`; the room has
@@ -790,6 +1043,15 @@ room's own `config.yaml`.
   until 2026-08-22; an entry still carrying it is invalid, skipped + logged.)
   With `agent: <handle>`, a `script_path:` or a one-line `prompt:` runs as that
   being's turn, and its reply is posted into the chat (empty or "…" posts nothing).
+- **`to: <chat>`** (on a `post:` or `agent:` beat, e.g. `to: "App Movil"` or
+  `to: General`) — everything the beat posts goes to that chat instead of its own.
+  The name is resolved like `/msg`'s, when the beat fires. An `agent:` beat may post
+  only where that being already answers; a `command:` beat only in its own
+  conversation's topics/forks; never a chatbox. Ambiguous, unknown or not allowed →
+  FAILED, nothing posted.
+- **`/media <path> [caption]`** as an own line of a beat's output sends the file as
+  media (to the beat's chat, or its `to:`); the file must be in the beat's own
+  folder, else the run is FAILED. `/reply`, `/react`, `/edit` lines are stripped, not run.
 
 The spine materializes the resolved set to `~/.egpt/heartbeats.readonly.yaml` —
 at the profile root, beside `config.readonly.yaml` and

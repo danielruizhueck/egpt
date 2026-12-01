@@ -30,7 +30,7 @@ import { createShellPort } from '../src/bridges/shell-port.mjs';
 import { responseFrame, authMac, macMatches } from '../src/shell/auth.mjs';
 import { MOUTH_PATH } from '../src/shell/mouth.mjs';
 import { BEING_PATH, isBeingDial, askFrame, askResultFrame, parseAskFrame, SPINE_PORT_ENV, BEING_TOKEN_ENV, ASK_SPINE_ENV, CDP_MODULE_ENV, NATIVE_WS_ENV } from '../src/shell/being.mjs';
-import { createBeingLink, askSpineClientPath } from '../src/spine/being-link.mjs';
+import { createBeingLink, askSpineClientPath, readRemoteBeings } from '../src/spine/being-link.mjs';
 import { createLoginLimb } from '../src/spine/login.mjs';
 import { createSandboxCliSession } from '../src/sandbox-cli-session.mjs';
 import { createCommands } from '../src/spine/commands.mjs';
@@ -98,8 +98,8 @@ const seatEditor = (server) => { const ws = server.dial(); answerChallenge(ws, S
 // A fake launcher process: enough for createSandboxCliSession to spawn through, read synchronously.
 function launcherSpawn() {
   const calls = [];
-  const spawnFn = (bin, args) => {
-    calls.push(args);
+  const spawnFn = (bin, args, opts) => {
+    calls.push({ args, opts });
     const proc = new EventEmitter();
     proc.stdout = new EventEmitter(); proc.stdout.setEncoding = () => {};
     proc.stderr = new EventEmitter(); proc.stderr.setEncoding = () => {};
@@ -109,12 +109,13 @@ function launcherSpawn() {
   };
   return { spawn: spawnFn, calls };
 }
-const setEnvOf = (args) => (args.includes('-SetEnv') ? JSON.parse(args[args.indexOf('-SetEnv') + 1]) : []);
+// win32: the launcher's setEnv list rides its env as EGPT_BOX_SETENV, never its argv.
+const setEnvOf = (call) => (call.opts?.env?.EGPT_BOX_SETENV ? JSON.parse(call.opts.env.EGPT_BOX_SETENV) : []);
 // A deterministic secret so a test can look for it everywhere it must NOT be.
 const fixedBytes = (fill) => (n) => Buffer.alloc(n, fill);
 
 describe('REPRODUCE: a boxed being has no way to ask the spine for its browser', () => {
-  it('a boxed ccode session is handed a browser credential through the ONE -SetEnv element', async () => {
+  it('a boxed ccode session is handed a browser credential through the ONE setEnv list', async () => {
     const f = launcherSpawn();
     const minted = [];
     const beingLink = { mint: () => { minted.push(1); return { env: ['EGPT_BEING_TOKEN=minted-secret'], revoke: () => {} }; } };
@@ -246,6 +247,73 @@ describe('the link: a secret per boxed session, and one request', () => {
   });
 });
 
+describe('remote beings: a being on another node answers with a standing secret from config', () => {
+  const SECRET = 'r'.repeat(40);
+  const entry = { being: 'egpt', surface: 'telegram', slug: 'An', token_file: 'secrets/ekg.token' };
+  const WHO = { being: 'egpt', surface: 'telegram', slug: 'An', boxed: true, remote: 'ekg' };
+  const files = (m) => (f) => { if (!(f in m)) throw new Error(`ENOENT ${f}`); return m[f]; };
+  const read = (cfg, m) => readRemoteBeings(cfg, { home: '/h', read: files(m) });
+
+  it('readRemoteBeings: a complete entry is read (token trimmed, relative to home); the incomplete are skipped', () => {
+    expect(read({ remote_beings: { ekg: entry } }, { [join('/h', 'secrets/ekg.token')]: `${SECRET}\n` })).toEqual([{ name: 'ekg', being: 'egpt', surface: 'telegram', slug: 'An', secret: SECRET }]);
+    const m = { [join('/h', 'secrets/ekg.token')]: SECRET };
+    for (const bad of [{ ...entry, slug: '' }, { ...entry, being: undefined }, { ...entry, token_file: '' }, null, 'x']) {
+      expect(read({ remote_beings: { ekg: bad } }, m)).toEqual([]);
+    }
+  });
+
+  it('readRemoteBeings: a short token, an unreadable file, and a non-object remote_beings are skipped', () => {
+    expect(read({ remote_beings: { ekg: entry } }, { [join('/h', 'secrets/ekg.token')]: 'r'.repeat(31) })).toEqual([]);
+    expect(read({ remote_beings: { ekg: entry } }, {})).toEqual([]);
+    for (const v of [undefined, null, 'ekg', 5, [entry]]) expect(read({ remote_beings: v }, {})).toEqual([]);
+    expect(read(undefined, {})).toEqual([]);
+  });
+
+  it('readRemoteBeings: an absolute token_file is used as is, not joined to home', () => {
+    const abs = join(STORE, 'abs.token');
+    expect(read({ remote_beings: { ekg: { ...entry, token_file: abs } } }, { [abs]: SECRET })).toHaveLength(1);
+  });
+
+  it('identify: a remote\'s secret names the being it stands in for, boxed, with remote: name; a wrong mac is nobody', () => {
+    const link = createBeingLink({ port: 1, startBrowser: async () => ({ ok: true }), remotes: () => [{ name: 'ekg', ...entry, secret: SECRET }] });
+    expect(link.identify(authMac(SECRET, 'n'), 'n')).toEqual(WHO);
+    expect(link.identify(authMac('s'.repeat(40), 'n'), 'n')).toBe(null);
+    expect(link.identify(authMac(SECRET, 'n1'), 'n2')).toBe(null);
+  });
+
+  it('identify: live session secrets still work alongside remotes', () => {
+    const link = createBeingLink({ port: 1, startBrowser: async () => ({ ok: true }), randomBytes: fixedBytes(7), remotes: () => [{ name: 'ekg', ...entry, secret: SECRET }] });
+    link.forBeing(E_IN_ACIM).mint();
+    expect(link.identify(authMac('07'.repeat(32), 'n'), 'n')).toEqual(E_IN_ACIM);
+    expect(link.identify(authMac(SECRET, 'n'), 'n')).toEqual(WHO);
+  });
+
+  it('identify: a remotes() that throws is null plus a log line, never a throw; live secrets still answer', () => {
+    const logs = [];
+    const link = createBeingLink({ port: 1, startBrowser: async () => ({ ok: true }), randomBytes: fixedBytes(7), remotes: () => { throw new Error('bad yaml'); }, onLog: (m) => logs.push(m) });
+    link.forBeing(E_IN_ACIM).mint();
+    expect(link.identify(authMac(SECRET, 'n'), 'n')).toBe(null);
+    expect(logs).toEqual(['remote_beings unreadable — bad yaml']);
+    expect(link.identify(authMac('07'.repeat(32), 'n'), 'n')).toEqual(E_IN_ACIM);
+  });
+
+  it('identify: read fresh per handshake — an entry removed between handshakes stops matching', () => {
+    let list = [{ name: 'ekg', ...entry, secret: SECRET }];
+    const link = createBeingLink({ port: 1, startBrowser: async () => ({ ok: true }), remotes: () => list });
+    expect(link.identify(authMac(SECRET, 'n'), 'n')).toEqual(WHO);
+    list = [];
+    expect(link.identify(authMac(SECRET, 'n'), 'n')).toBe(null);
+  });
+
+  it('ask: the audit line names the remote — "via remote ekg" — and a local being\'s line is unchanged', async () => {
+    const logs = [];
+    const link = createBeingLink({ port: 1, startBrowser: async () => ({ ok: true, launched: true, detail: 'up' }), onLog: (m) => logs.push(m) });
+    await link.ask(WHO, parseAskFrame(askFrame({ ask: 'browser', action: 'start' })));
+    await link.ask(E_IN_ACIM, parseAskFrame(askFrame({ ask: 'browser', action: 'start' })));
+    expect(logs).toEqual(['egpt (telegram/An) via remote ekg asked browser start → launched — up', 'e (room/acim) asked browser start → launched — up']);
+  });
+});
+
 // ── 2. THE LIMB ───────────────────────────────────────────────────────────────────────────────
 describe('/being on the console port: routed like /peer, never the console seat', () => {
   it('a WRONG secret is refused and logged; the operator\'s editor still takes the seat afterwards', async () => {
@@ -361,7 +429,7 @@ describe('the mint: a boxed ccode session is handed its credential, and loses it
     return { s, f, logs };
   };
 
-  it('four NAME=VALUE entries join the ONE -SetEnv element, after the existing ones; nothing else in the argv moves', () => {
+  it('four NAME=VALUE entries join the ONE setEnv list, after the existing ones; nothing in the argv moves', () => {
     const link = createBeingLink({ port: 23475, clientPath: 'C:/x/ask-spine.mjs', startBrowser: async () => ({ ok: true }), randomBytes: fixedBytes(5) });
     const plain = build();
     const withLink = build({ beingLink: link.forBeing(E_IN_ACIM) });
@@ -370,9 +438,7 @@ describe('the mint: a boxed ccode session is handed its credential, and loses it
       ...setEnvOf(plain.f.calls[0]),
       `${SPINE_PORT_ENV}=23475`, `${BEING_TOKEN_ENV}=${secret}`, `${ASK_SPINE_ENV}=C:/x/ask-spine.mjs`, `${CDP_MODULE_ENV}=file:///C:/x/being-cdp.mjs`,
     ]);
-    expect(withLink.f.calls[0].filter((a) => a === '-SetEnv')).toHaveLength(1);
-    const blank = (args) => args.map((v, i) => (args[i - 1] === '-SetEnv' ? '<setenv>' : v));
-    expect(blank(withLink.f.calls[0])).toEqual(blank(plain.f.calls[0]));
+    expect(withLink.f.calls[0].args).toEqual(plain.f.calls[0].args);
     // the value is in the child's environment and NOWHERE the node logs
     for (const l of withLink.logs) expect(l).not.toContain(secret);
     plain.s.close(); withLink.s.close();

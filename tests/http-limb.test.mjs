@@ -197,6 +197,23 @@ describe('sessions', () => {
     expect(HTTP_STRINGS.earlier).toBe('(conversación iniciada antes: {n} mensajes)');
   });
 
+  it('a beforeLine that throws {refused} fails the line with 409 title_taken (no holder in the body), delivers nothing, and keeps the session out of the saved state', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'egpt-http-state-'));
+    try {
+      const { post, got, lines, b } = await limb(undefined, { stateDir, beforeLine: async () => { throw Object.assign(new Error('chat_title "x" is already http:acme-9 folder'), { refused: true }); } });
+      const r = await post({ text: 'hola' });
+      expect(r.status).toBe(409);
+      const body = await r.json();
+      expect(body).toEqual({ error: 'title_taken', message: 'this name is already in use here' });
+      expect(JSON.stringify(body)).not.toContain('http:');
+      expect(got).toEqual([]);
+      expect(lines.some((l) => l.includes('is already http:acme-9'))).toBe(true);
+      await new Promise((r2) => setTimeout(r2, 100));
+      expect(JSON.parse(await readFile(join(stateDir, 'http-sessions.json'), 'utf8'))).toEqual({});
+      b.stop();
+    } finally { await rm(stateDir, { recursive: true, force: true }); }
+  });
+
   it('a failing beforeLine is logged and the line still enters', async () => {
     const { post, got, lines } = await limb(undefined, { beforeLine: () => { throw new Error('seed folder missing'); } });
     expect((await post({ text: 'hola' })).status).toBe(200);
@@ -573,6 +590,32 @@ describe('the chatbox UI: info and its files (a plugin; the limb knows only the 
     for (const name of ['page.html', '.hidden.css', 'out.css', 'missing.js', 'nope']) expect((await fetch(`${url()}${name}`)).status, name).toBe(404);
     for (const path of ['skin/skin.css', '..%2Foutside.css', '%2E%2E/outside.css']) expect((await fetch(`${url()}${path}`)).status, path).toBe(404);
     expect((await fetch(`http://127.0.0.1:${port}/chat/acme/../outside.css`)).status).toBe(404);
+  });
+
+  it('a chatbox block\'s client: client_name, else the block name; url is the old name, still read and logged', () => {
+    const logs = [];
+    const cfg = (blocks) => ({ limbs: { http: { chatboxes: Object.keys(blocks) } }, ...blocks });
+    expect(Object.keys(chatboxesOf(cfg({ contoso: { being: 'ed' } })))).toEqual(['contoso']);
+    expect(Object.keys(chatboxesOf(cfg({ a: { client_name: 'democlient', being: 'ed' } })))).toEqual(['democlient']);
+    const legacy = chatboxesOf(cfg({ a: { url: 'democlient', being: 'ed' } }), (m) => logs.push(m));
+    expect(Object.keys(legacy)).toEqual(['democlient']);
+    expect(logs).toEqual(["the a: block's url is now client_name — rename it"]);
+    logs.length = 0;
+    const both = chatboxesOf(cfg({ a: { client_name: 'sales', url: 'support', being: 'ed' } }), (m) => logs.push(m));
+    expect(Object.keys(both)).toEqual(['sales']);
+    expect(logs).toEqual([]);
+    for (const box of [legacy.democlient, both.sales]) {
+      expect(box).not.toHaveProperty('url');
+      expect(box).not.toHaveProperty('client_name');
+      expect(box.strings).not.toHaveProperty('url');
+    }
+  });
+
+  it('two blocks of one client: the second is skipped and the message names client_name', () => {
+    const logs = [];
+    const boxes = chatboxesOf({ limbs: { http: { chatboxes: ['a', 'b'] } }, a: { being: 'ed' }, b: { client_name: 'a', being: 'ed' } }, (m) => logs.push(m));
+    expect(Object.keys(boxes)).toEqual(['a']);
+    expect(logs[0]).toContain("block's client_name 'a'");
   });
 
   it('a relative ui: folder is under home; limbs.http.ui is the default of a chatbox with none', async () => {

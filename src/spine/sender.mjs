@@ -355,6 +355,16 @@ export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onLog 
         else onLog(`${what} ${being}/${chatId}: ${who} is saying this reply but could not place the ${emoji} (${r?.reason ?? 'no answer'}${r?.detail ? `: ${r.detail}` : ''}) — no reaction from this account either, it is not the one answering`);
         return r?.ok === true;
       },
+      // The reactions the account react() would use shows on the message, its own only (the bridge's
+      // ownReactions, 2026-11-25): their keys, or null when they cannot be read (no such read, a peer link).
+      async ownReactions(msgId, keyOf, { here = false } = {}) {
+        if (here) return (await out.bridge.ownReactions?.(chatId, msgId)) ?? null;
+        const says = out.route();
+        const mouthChat = says ? await says : null;
+        if (!mouthChat) return peerMouth?.mouthIsElsewhere?.(chatId, being) ? null : ((await out.bridge.ownReactions?.(chatId, msgId)) ?? null);
+        if (!mouthChat.bridge) return null;
+        return (await peerMouth.ownReactions?.(mouthChat, await keyOf())) ?? null;
+      },
       // Does a local mouth on another account hold its own copy of the message `keyOf` names, within
       // `wait` (the train's handover, 2026-11-04)? false: none, or no such mouth.
       async mouthHas(keyOf, wait = null, what = 'react') {

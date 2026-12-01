@@ -403,6 +403,165 @@ describe('daemon runtime fake-world harness', () => {
     });
   });
 
+  // EVERY node runs its pending migrations when it upgrades (operator 2026-11-20: "all nodes, not
+  // only peer, should run migrations"). /upgrade, /upgrade full and the auto ones all end in
+  // runUpgrade, so the runner (setup/migrate.mjs, as a child: the NEW code on disk) runs there,
+  // after the pull + npm install and before the respawn. A failed migration still respawns the new
+  // code (what setup/upgrade.ps1 does: "the deploy landed, the migration chain stopped") and says so
+  // loudly on the back-up line; the return value is the seam for the later upgrade monitor.
+  describe('/upgrade runs the pending migrations', () => {
+    const SPINE_SIDECAR = { chatId: 'tg:-1000000000104/3', kind: '/upgrade', preSha: 'oldsha', pid: 7 };
+    const ELEV = 'from an ADMINISTRATOR shell:  "C:\\node.exe" "C:\\repo\\egpt\\setup\\migrate.mjs" --egpt-home "C:\\home\\.egpt"';
+    const upgradeMigrating = async ({ shas = ['oldsha', 'newsha'], pull = { status: 0 }, npm = 0, migrate = { status: 0, out: '' } }) => {
+      const writes = [];
+      const order = [];
+      let childrenAtMigrate = null;
+      let h;
+      const base = makeSpawnSync({ shas });
+      const spawnSync = (cmd, args = [], opts = {}) => {
+        if (/migrate\.mjs$/.test(String(args[0] ?? ''))) {
+          order.push('migrate');
+          childrenAtMigrate = h.children.length;
+          base.calls.push({ cmd, args, opts });
+          return { status: migrate.status, stdout: Buffer.from(migrate.out), stderr: Buffer.from('') };
+        }
+        if (cmd === 'npm install') { order.push('npm'); return { status: npm }; }
+        if (cmd === 'git' && args[0] === 'pull') { order.push('pull'); return { stdout: Buffer.from(''), stderr: Buffer.from(''), ...pull }; }
+        if (cmd === 'git' && args[0] === 'rev-list') return { status: 0, stdout: Buffer.from('3\n') };
+        return base(cmd, args, opts);
+      };
+      h = makeRuntime({
+        spawnSync,
+        readFileSync: (p) => { if (String(p).includes('restart-announce.json')) return JSON.stringify(SPINE_SIDECAR); const e = new Error('missing'); e.code = 'ENOENT'; throw e; },
+        writeFileSync: (p, body) => writes.push({ p: String(p), body: String(body) }),
+      });
+      h.runtime.spawnShell();
+      await h.children[0].child.handlers.exit(UPGRADE_EXIT_CODE, null);
+      return {
+        order, childrenAtMigrate, respawned: h.children.length === 2,
+        calls: base.calls.filter((c) => /migrate\.mjs$/.test(String(c.args[0] ?? ''))),
+        sidecars: writes.filter((w) => w.p.includes('restart-announce.json')).map((w) => JSON.parse(w.body)),
+      };
+    };
+
+    it('runs after the pull and npm install, before the respawn, on this profile', async () => {
+      const r = await upgradeMigrating({});
+      expect(r.order).toEqual(['pull', 'npm', 'migrate']);
+      expect(r.childrenAtMigrate).toBe(1);   // the new spine is not up yet
+      expect(r.respawned).toBe(true);
+      expect(r.calls).toHaveLength(1);
+      expect(r.calls[0].args.slice(1)).toEqual(['--egpt-home', 'C:/home/.egpt']);
+      expect(String(r.calls[0].args[0]).replaceAll('\\', '/')).toBe('C:/repo/egpt/setup/migrate.mjs');
+    });
+
+    it('also when the pull brought nothing: a checkout pulled earlier may still have pending ones', async () => {
+      const r = await upgradeMigrating({ shas: ['oldsha'] });
+      expect(r.order).toEqual(['pull', 'migrate']);
+      expect(r.respawned).toBe(true);
+    });
+
+    it('nothing pending (exit 0): silent, the outcome line is what it was', async () => {
+      const r = await upgradeMigrating({});
+      expect(r.sidecars).toEqual([{ ...SPINE_SIDECAR, outcome: 'pulled 3 commits, npm install ok' }]);
+    });
+
+    it('exit 2 (pending elevation): says so once with the exact command, and still respawns', async () => {
+      const out = ['  0054  PENDING - a thing  [needs elevation]', '      change', `    ${ELEV}`, '    or from this one:  Start-Process ...'].join('\n');
+      const r = await upgradeMigrating({ migrate: { status: 2, out } });
+      expect(r.respawned).toBe(true);
+      expect(r.sidecars).toHaveLength(1);
+      expect(r.sidecars[0].outcome).toBe('pulled 3 commits, npm install ok, migrations pending elevation');
+      expect(r.sidecars[0].note).toContain('0054');
+      expect(r.sidecars[0].note).toContain(ELEV.replace('from an ADMINISTRATOR shell:  ', ''));
+      expect(r.sidecars[0].note.split('\n')).toHaveLength(1);
+    });
+
+    // Operator 2026-11-21: a migration that changes operator-owned config is PENDING APPROVAL (runner
+    // exit 3): not applied, said once per migration on the back-up note, one line each, with the
+    // chat command and the shell one. The runner prints the full id (0025-everyone-in-a-box).
+    const APPROVAL_OUT = [
+      '  0025-everyone-in-a-box  PENDING APPROVAL - every being is in the OS box unless it says otherwise',
+      '      change a', '  ****', '    approve:  "node" "migrate.mjs" --approve 0025',
+      '  0029-the-admin-channel-is-declared  PENDING APPROVAL - the admin channel is declared',
+      '      change b', '', 'migrations: NOT CONVERGED - a migration is PENDING APPROVAL (or BLOCKED behind one), see above.',
+    ].join('\n');
+
+    it('exit 3 (pending approval): one line per migration on the note, with summary and both commands, and still respawns', async () => {
+      const r = await upgradeMigrating({ migrate: { status: 3, out: APPROVAL_OUT } });
+      expect(r.respawned).toBe(true);
+      expect(r.sidecars[0].outcome).toBe('pulled 3 commits, npm install ok, 2 migrations pending approval');
+      const lines = r.sidecars[0].note.split('\n');
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toContain('migration 0025 needs your approval: every being is in the OS box unless it says otherwise');
+      expect(lines[0]).toContain('/<handle> migrate approve 0025');
+      expect(lines[0]).toContain('/<handle> migrate decline 0025');
+      expect(lines[0]).toContain('node setup/migrate.mjs --approve 0025 | --decline 0025');
+      expect(lines[1]).toContain('migration 0029 needs your approval: the admin channel is declared');
+      expect(r.sidecars[0].note).not.toMatch(/elevation|FAILED/);
+    });
+
+    it('quiet pending approvals are not posted; the non-quiet one is; all quiet = no note', async () => {
+      const quietLine = (id) => `  ${id}-x  PENDING APPROVAL (quiet: newer applied) - quiet ${id}`;
+      const mixed = await upgradeMigrating({ migrate: { status: 3, out: [quietLine('0025'), APPROVAL_OUT.split('\n').slice(3).join('\n')].join('\n') } });
+      expect(mixed.sidecars[0].outcome).toBe('pulled 3 commits, npm install ok, 1 migration pending approval');
+      expect(mixed.sidecars[0].note).toContain('migration 0029 needs your approval');
+      expect(mixed.sidecars[0].note).not.toContain('0025');
+      const allQuiet = await upgradeMigrating({ migrate: { status: 0, out: quietLine('0025') } });
+      expect(allQuiet.sidecars[0].note ?? '').not.toMatch(/approval/);
+      expect(allQuiet.sidecars[0].outcome).not.toMatch(/approval/);
+    });
+
+    it('exit 2 with elevation AND approval pending: both are said, each on its own line', async () => {
+      const out = ['  0054-thing  PENDING - a thing  [needs elevation]', `    ${ELEV}`, APPROVAL_OUT].join('\n');
+      const r = await upgradeMigrating({ migrate: { status: 2, out } });
+      expect(r.sidecars[0].outcome).toBe('pulled 3 commits, npm install ok, migrations pending elevation, 2 migrations pending approval');
+      const lines = r.sidecars[0].note.split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toContain('0054 needs elevation');
+      expect(lines[1]).toContain('migration 0025 needs your approval');
+    });
+
+    it('runUpgrade returns the pending approvals on the seam', async () => {
+      const { runtime } = makeRuntime({
+        spawnSync: (cmd, args = []) => /migrate\.mjs$/.test(String(args[0] ?? '')) ? { status: 3, stdout: Buffer.from(APPROVAL_OUT) } : makeSpawnSync({ shas: ['a', 'b'] })(cmd, args),
+      });
+      expect((await runtime.runUpgrade()).migrations.pendingApproval.map((a) => a.id)).toEqual(['0025', '0029']);
+    });
+
+    it('exit 1 (failed): names the migration and the reason, still respawns the new code', async () => {
+      const out = ['  0053  done (applied, x)', '', '  0054  FAILED - the chain stops here, nothing after it runs, and it is not recorded', '      config.yaml has no networks block', '', 'migrations: FAILED - see above.'].join('\n');
+      const r = await upgradeMigrating({ migrate: { status: 1, out } });
+      expect(r.respawned).toBe(true);
+      expect(r.sidecars[0].outcome).toBe('pulled 3 commits, npm install ok, migration 0054 FAILED');
+      expect(r.sidecars[0].note).toContain('0054');
+      expect(r.sidecars[0].note).toContain('config.yaml has no networks block');
+      expect(r.sidecars[0].note).toMatch(/new code is running/);
+    });
+
+    it('exit 1 with no parsable id (runner died): still loud', async () => {
+      const r = await upgradeMigrating({ migrate: { status: 1, out: 'FAILED before any migration ran: ledger does not parse' } });
+      expect(r.sidecars[0].note).toContain('ledger does not parse');
+    });
+
+    it('a pull that failed runs nothing: the code did not change', async () => {
+      const r = await upgradeMigrating({ shas: ['oldsha'], pull: { status: 128, stderr: Buffer.from('fatal\n') } });
+      expect(r.order).toEqual(['pull']);
+    });
+
+    it('an npm install that failed runs nothing: the migrations may need the new deps, and it says so', async () => {
+      const r = await upgradeMigrating({ npm: 1 });
+      expect(r.order).toEqual(['pull', 'npm']);
+      expect(r.sidecars[0].outcome).toBe('pulled 3 commits, npm install exited 1, migrations skipped');
+    });
+
+    it('runUpgrade returns the seam: what the migrations did', async () => {
+      const { runtime, children } = makeRuntime({
+        spawnSync: (cmd, args = []) => /migrate\.mjs$/.test(String(args[0] ?? '')) ? { status: 1, stdout: Buffer.from('  0054  FAILED - x\n      boom\n') } : makeSpawnSync({ shas: ['a', 'b'] })(cmd, args),
+      });
+      expect(await runtime.runUpgrade()).toMatchObject({ pulled: true, migrations: { exitCode: 1, failedId: '0054' } });
+    });
+  });
+
   // === restart-announce sidecar — the daemon writes a fallback marker for the two exit
   // paths where the dying spine never got a chance to write its own (announceAndExit's
   // graceful path is untouched/out of scope): a genuine crash, and a wedge-kill. Same
@@ -698,6 +857,7 @@ describe('boot-failure recovery ladder (never-healthy crash loop)', () => {
       expect(iCommit).toBeGreaterThan(iAdd);
       expect(iVerify).toBeGreaterThan(iCommit);
       expect(iBack).toBeGreaterThan(iVerify);          // destructive step LAST, behind the gate
+      expect(h.spawnSync.calls[iVerify].opts.env.MSYS).toMatch(/\bnoglob\b/);   // rescue/…^{commit} reaches an msys2 git intact (git-env.test.mjs)
       expect(sigs.some((s) => s.startsWith('git push -u origin rescue/'))).toBe(true);
       expect(h.logs.join('')).toContain('and the working copy cleaned');
     });
@@ -2096,5 +2256,118 @@ describe('/upgrade full renews the daemon', () => {
     expect(await leaves({}, { entrypoint: true })).toBe(true);
     expect(await leaves({}, { platform: 'win32', entrypoint: true })).toBe(false);
     expect(await leaves({})).toBe(false);
+  });
+});
+
+// /upgrade full in Session 1 (operator 2026-11-21): the task's launcher runs the daemon again on 46. In
+// between nobody holds s1.claim, and the Session 0 daemon must not take the profile for those seconds:
+// the leaving daemon marks state/s1.renewing while it still holds the claim, Session 0 holds off while
+// the mark is under a minute old, and the next Session 1 daemon removes it once it holds the claim.
+describe('/upgrade full in Session 1: Session 0 never takes the profile in between', () => {
+  const name = (p) => String(p).replace(/\\/g, '/').split('/').pop();
+  function node() {
+    let at = CLOCK;
+    const files = new Map(), locks = new Map(), events = [];
+    let fd = 10;
+    const daemon = (session1, env = session1 ? { EGPT_DAEMON_RESPAWNS: '1' } : {}) => {
+      const processObj = makeProcess();
+      processObj.pid = session1 ? 5001 : 5000;
+      Object.assign(processObj.env, session1 ? { EGPT_SESSION1: '1' } : {}, env);
+      const intervals = [], timers = [];
+      const h = makeRuntime({
+        processObj,
+        now: () => at,
+        statSync: () => ({ mtimeMs: at - 10_000 }),
+        readFileSync: (p) => { if (files.has(name(p))) return files.get(name(p)); const e = new Error('missing'); e.code = 'ENOENT'; throw e; },
+        writeFileSync: (p, body) => { files.set(name(p), String(body)); events.push(`write ${name(p)}`); },
+        unlinkSync: (p) => { files.delete(name(p)); },
+        liveDaemonPid: fakeLive,
+        lockFile: (p) => { if (locks.has(name(p))) return null; fd += 1; locks.set(name(p), fd); return fd; },
+        unlockFile: (f) => { for (const [k, v] of locks) if (v === f) { locks.delete(k); events.push(`unlock ${k}`); } },
+        lockHeld: (p) => locks.has(name(p)),
+        setInterval: (fn, ms) => { const t = { fn, ms, ref() { return t; }, unref() { return t; } }; intervals.push(t); return t; },
+        clearInterval: (t) => { if (t) t.cleared = true; },
+        setTimeout: (fn, ms) => { timers.push({ fn, ms }); },
+        spawnSync: makeSpawnSync({ shas: ['oldsha'] }),
+      });
+      const tick = () => intervals.filter((t) => t.ms === 3_000 && !t.cleared).forEach((t) => t.fn());
+      return { ...h, tick, leave: () => timers.splice(0).forEach((t) => t.fn()) };
+    };
+    return { files, locks, events, daemon, later: (ms) => { at += ms; } };
+  }
+  // S1 runs the node, S0 holds off; S1's spine leaves with 46 and its daemon exits.
+  async function renewing() {
+    const n = node();
+    const s1 = n.daemon(true);
+    s1.runtime.start();
+    const s0 = n.daemon(false);
+    s0.runtime.start();
+    expect([s1.children.length, s0.children.length]).toEqual([1, 0]);
+    await s1.children[0].child.handlers.exit(UPGRADE_FULL_EXIT_CODE, null);
+    s1.leave();
+    expect(s1.processObj.exits).toEqual([UPGRADE_FULL_EXIT_CODE]);
+    expect(n.locks.has('s1.claim')).toBe(false);
+    return { n, s1, s0 };
+  }
+
+  it('the mark is written while s1.claim is still held', async () => {
+    const { n } = await renewing();
+    const marked = n.events.indexOf('write s1.renewing');
+    expect(marked).toBeGreaterThan(-1);
+    expect(marked).toBeLessThan(n.events.indexOf('unlock s1.claim'));
+  });
+
+  it('S0 holds off through the gap; the relaunched S1 daemon claims the profile, spawns, and removes the mark', async () => {
+    const { n, s0 } = await renewing();
+    n.later(3_000);
+    s0.tick();
+    expect(s0.children).toHaveLength(0);
+    expect(s0.runtime.state.holding).toMatch(/renew/);
+    expect(n.locks.has('runner.lock')).toBe(false);
+
+    const next = n.daemon(true);
+    next.runtime.start();
+    expect(next.processObj.exits).toEqual([]);
+    expect(next.children).toHaveLength(1);
+    expect(n.files.has('s1.renewing')).toBe(false);
+    s0.tick();
+    expect(s0.children).toHaveLength(0);
+    expect(s0.runtime.state.holding).toMatch(/s1\.claim/);
+  });
+
+  it('a relaunch that never comes: after a minute S0 takes the profile', async () => {
+    const { n, s0 } = await renewing();
+    n.later(59_000);
+    s0.tick();
+    expect(s0.children).toHaveLength(0);
+    n.later(2_000);
+    s0.tick();
+    expect(s0.children).toHaveLength(1);
+  });
+
+  it('no mark without the relaunch: an S1 daemon nothing respawns, and S0 at a logoff, are as before', async () => {
+    const n = node();
+    const s1 = n.daemon(true, {});
+    s1.runtime.start();
+    const s0 = n.daemon(false);
+    s0.runtime.start();
+    await s1.children[0].child.handlers.exit(UPGRADE_FULL_EXIT_CODE, null);
+    expect(s1.children).toHaveLength(2);           // spine only
+    expect(s1.processObj.exits).toEqual([]);
+    expect(n.files.has('s1.renewing')).toBe(false);
+
+    s1.runtime.shutdown('SIGTERM');                // a logoff: the claim goes, with no mark
+    s0.tick();
+    expect(s0.children).toHaveLength(1);
+  });
+
+  it('S0 renewing itself (respawned by its service or container) writes no mark', async () => {
+    const n = node();
+    const s0 = n.daemon(false, { EGPT_DAEMON_RESPAWNS: '1' });
+    s0.runtime.start();
+    await s0.children[0].child.handlers.exit(UPGRADE_FULL_EXIT_CODE, null);
+    s0.leave();
+    expect(s0.processObj.exits).toEqual([UPGRADE_FULL_EXIT_CODE]);
+    expect(n.files.has('s1.renewing')).toBe(false);
   });
 });

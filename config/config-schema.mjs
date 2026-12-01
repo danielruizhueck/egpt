@@ -235,6 +235,21 @@ export const CONFIG_SCHEMA = {
         own chat. Default false. admin_channel unset/unresolvable → nothing is
         posted (fail-closed) and a warning logs; it never falls back to the own
         chat. A non-boolean skips the entry.
+      to
+        "<chat>" on a post: or agent: beat — everything the beat posts (the
+        announcement, the post: text, a turn's reply, its /media lines) goes to
+        that chat instead of its own. Named like /msg's <chat> (name, slug or
+        "Group/topic", case- and accent-blind), resolved when the beat fires;
+        never a chatbox or a being's own chat. An agent: beat only where that
+        being already answers; a command: beat only in its own conversation's
+        topics/forks. Ambiguous, unknown or not allowed → FAILED, nothing posted.
+        Unset = the own chat. silent: true wins over it.
+      /media
+        An own line "/media <path> [caption]" in a beat's output sends the file
+        as media (the reply-action executor), to the beat's chat (or its to:);
+        the file must sit in the BEAT's own conversation folder. A path that is
+        outside it or missing makes the run FAILED. Other action lines (/reply,
+        /react, /edit …) have no message to act on: stripped, not run.
 
     FIRING ANNOUNCEMENT (operator 2026-09-30):
       Every beat that SENDS into a chat — a post: command, an agent: turn — posts
@@ -884,6 +899,12 @@ export const CONFIG_SCHEMA = {
         trust_proxy       default false. true: a visitor's address is the last
                           X-Forwarded-For entry (what the proxy saw); false: the
                           socket's address
+        public_url        optional, no default: the site's public address (https://example.org).
+                          Set: /<handle> secret answers with <public_url><ayde path>/secret/<session>
+                          (this limb serves the page, behind the site's proxy). Unset: it answers with
+                          a temporary cloudflared tunnel to a listener serving only that page, closed
+                          with the session; no limb needed. Either way the page waits for
+                          /<handle> secret confirm <code> typed in that chat
         ayde              { on: false (default) | true, path: /ayde,
                           public_max_level: team (default) | devs | admin | root,
                           scope: [] (default) }:
@@ -900,7 +921,7 @@ export const CONFIG_SCHEMA = {
                                 port: 8095
                                 chatboxes: [ contoso_marketer, contoso_soporte ]
                             contoso_marketer:
-                              url: contoso
+                              client_name: contoso
                               being: asesor
                               seed: seeds/contoso
                               title: "🐶 Agente Contoso SI"
@@ -909,16 +930,16 @@ export const CONFIG_SCHEMA = {
                               team_group: -1000000000102
                               label: Marketer — website
                             contoso_soporte:
-                              url: democlient
+                              client_name: democlient
                               being: soporte
                               identity: required
                               allowed_origins: [ … ]
                           A block holds a <client>'s keys (below), the limb's strings written
                           flat beside them (ended, earlier); a strings: map there still
                           works, a flat key beats it. identity is the mode: its text goes in
-                          strings:. url: the <client>, in the URL (/chat/contoso/widget.js),
+                          strings:. client_name: the <client>, in the URL (/chat/contoso/widget.js),
                           the chat ids (http:contoso-<sid>), the folders and the key file;
-                          default the block's name. A name with no block (a map): logged and
+                          default the block's name (url: its old name, still read). A name with no block (a map): logged and
                           skipped. A block and a clients entry with the same <client>: the
                           block wins (logged). The blocks are restart-only, as limbs is.
                           /ayde lists the blocks in this order, then clients'.
@@ -999,7 +1020,19 @@ export const CONFIG_SCHEMA = {
                               {<claim>} of the token (e.g. "{school} · {short_name}"). A claim with no value
                               is empty and the separator it leaves goes. Default
                               "{abrin} · {short_name} · {username}". Recorded as "title" in the
-                              conversation's desktop/user.json when it starts; unsigned: none ("Visitor")
+                              conversation's desktop/user.json when it starts; unsigned: none ("Visitor").
+                              It also NAMES the signed visitor's folder, with no client prefix (cut at 255;
+                              renamed, thread kept, when a claim changes; a repeat title takes the chat id's
+                              tail, unless unique_title): "{abrin}-{user_type}-{username}-{short_name}" -> http/abc-P-jdoe-Jane Doe.
+                              Unsigned: <client>-<key>. The chat id is unchanged
+            unique_title      true | false (default false). false: a chat_title another chat's folder
+                              already has takes the tail of the chat id (abc-3f9a1c). true: that chat is
+                              refused instead: its line gets 409 {error: "title_taken", message} (the
+                              spine log names the holder), nothing is saved, and a claim change onto a
+                              taken title keeps the current folder. Case-insensitive (Juan = juan). A
+                              returning visitor is never refused (the chat id comes from the identity key).
+                              Only sensible when chat_title names a unique claim, e.g. {username}: two
+                              visitors who share a name would lock the second out for good
             chat_subtitle     the same for the line under the title, default "{user_type}"
             identity          off (default) | optional | required: the host page's
                               signed user (below). required: a call without one is
@@ -1025,6 +1058,18 @@ export const CONFIG_SCHEMA = {
                               [cuentas] for every account of the person, signed by the site.
                               The card is rewritten when a verified line or init brings
                               other values for them, not only for a new conversation.
+            before_line       {command, timeout_ms, fail_text} (default none): a command run, awaited,
+                              before each visitor line (a typed one, the init: prime opening;
+                              not a bare init), before the being is invoked. command: an argv
+                              list or one path, no shell; {folder}, {chat_id} and {client} in it
+                              are filled (tools/template.mjs). stdin: one JSON object {folder,
+                              chat_id, client, claims} (claims: the verified identity's, null
+                              unsigned). timeout_ms default 8000 (then killed). Exit 0: the line
+                              goes on. Nonzero, a spawn error or the timeout: the being is not
+                              invoked; the line is recorded only (transcript, panel, team topic)
+                              and the chatbox's being says fail_text in that conversation. One
+                              log line with the exit code (or timeout) and the first 200 chars of
+                              stderr. Restart-only, like the rest of the block.
             conversation_by   session (default) | identity: identity puts every session of
                               one signed identity (its key) in ONE conversation, chat id
                               http:<client>-<16 hex of client + key>: one folder, thread,
@@ -2826,6 +2871,33 @@ export const CONFIG_SCHEMA = {
     Files are moved (not copied) one level, files only - a directory, symlink
     or junction in an outbox is skipped, never followed - and a name already
     present at the destination is never overwritten.
+
+    A VALUE MAY ALSO BE rclone:<remote>:<path>, for a node with no mount of
+    the folder (a Linux node reaching Google Drive through the web):
+
+      outbox_targets:
+        acim-drive: rclone:anrodz42:jose-lorenzo/ACIM-ES.v2
+
+    The same drain, the same rules: the folder is checked with \`rclone lsf
+    --max-depth 1 <remote>:<path>\` (failing = the whole drain is refused, the
+    folder is never created), a name listed there is never overwritten, and a
+    file leaves the outbox only after \`rclone copyto\` exits 0. The binary and
+    the rclone config file are the \`rclone\` block below. Any other value is a
+    local folder, as before.
+  `,
+
+  rclone: `
+    How the spine runs rclone, for an outbox_targets value written
+    rclone:<remote>:<path>. Both keys are optional:
+
+      rclone:
+        bin: /usr/local/bin/rclone        # DEFAULT: unset - \`rclone\` on PATH
+        config: /home/egpt/rclone.conf    # DEFAULT: unset - rclone's own default
+                                          # config file; else passed as --config <path>
+
+    The remote named in the target (anrodz42 above) must exist in that config
+    file; set it up once with \`rclone config\` as the user the spine runs as.
+    Read only by src/room-outbox.mjs, and only for an rclone: target.
   `,
 
   sandbox_oauth_token: `
@@ -2849,9 +2921,10 @@ export const CONFIG_SCHEMA = {
     own empty profile, denied the operator's ~/.claude/.credentials.json by
     the very ACLs that make the sandbox a sandbox.
 
-    HOW IT REACHES THE TURN: setup/sandbox-logon-launcher.ps1's
-    "-SetEnv CLAUDE_CODE_OAUTH_TOKEN=<value>", overlaid onto that ONE child's
-    environment block. Deliberately NOT the two easier routes, both of which
+    HOW IT REACHES THE TURN: setup/sandbox-logon-launcher.ps1's -SetEnv list
+    ("CLAUDE_CODE_OAUTH_TOKEN=<value>"), overlaid onto that ONE child's
+    environment block. On win32 the list rides the launcher's environment
+    (EGPT_BOX_SETENV), never its command line, which Windows PowerShell logs. Deliberately NOT the two easier routes, both of which
     outlive the turn: writing it into the pool account's profile leaves it on
     disk for the NEXT lease of that account, and a machine-wide environment
     variable hands it to every process on the box.
@@ -2864,7 +2937,8 @@ export const CONFIG_SCHEMA = {
     NEVER LOGGED. src/warm-cli-session.mjs's "warm-cli: spawn ..." line prints
     the INNER claude argv, which is built AND logged before sandboxSpawn wraps
     it; the -SetEnv pair is added inside that wrapper, and the launcher's own
-    New-SandboxEnvironmentBlock logs nothing either.
+    New-SandboxEnvironmentBlock logs nothing either. (Before 2026-11-29 the
+    win32 -SetEnv rode powershell.exe's argv, so event 400 logged it.)
   `,
 
   radio_quick_reply_string: `
@@ -3109,6 +3183,30 @@ export const CONFIG_SCHEMA = {
     <EGPT_HOME>/state/uploads/, never the being's own path.
     HISTORY: the per-conversation browser_uploads key (2026-10-17) is retired
     and ignored; the group decides.
+  `,
+
+  remote_beings: `
+    Beings on OTHER nodes that may use a chat's browser on THIS node, over ssh
+    (operator 2026-11-22: "ekg drives enu's browser over ssh").
+
+    SHAPE:
+      remote_beings:
+        ekg:                       # the name the audit line shows ("via remote ekg")
+          being: egpt              # the local being it stands in for
+          surface: telegram        # and the chat whose browser group it gets
+          slug: An
+          token_file: secrets/remote-beings/ekg.token   # relative to EGPT_HOME; 32+ chars
+
+    The remote node forwards this node's console port (shell.port) over ssh and
+    runs its scripts with EGPT_SPINE_PORT=<the forward>, EGPT_BEING_TOKEN=<the
+    secret> and EGPT_CDP=<its own src/tools/being-cdp.mjs>. It answers the same
+    nonce challenge a boxed session does; the secret never rides the wire. It is
+    always served as BOXED: the CDP filter and the group's uploads rule apply
+    (privileged_browser on that chat still lifts the filter).
+    Read fresh on every handshake: removing an entry, or its token file, stops it
+    without a restart. An entry missing a field, or with an unreadable or short
+    token, is skipped.
+    DEFAULT: absent = no remote beings.
   `,
 
   privileged_browser: `
@@ -3590,8 +3688,9 @@ export const CONFIG_SCHEMA = {
                      package). A hit: /upgrade full (the daemon renewed too);
                      none: /upgrade, spine only. One log line says which and why.
                      Where nothing respawns the daemon (EGPT_DAEMON_RESPAWNS=1
-                     or the container entrypoint, the daemon's own check: a
-                     Windows service or task is not assumed to), a hit is NOT run
+                     or the container entrypoint, the daemon's own check: the
+                     container and the Session 1 task's launcher set it, the
+                     Session 0 service is not assumed to), a hit is NOT run
                      full: it upgrades the spine only and posts one line that
                      /upgrade full is still needed by hand.
           auto and auto-full both: the existing drain (turns in flight finish, a
@@ -3795,6 +3894,188 @@ export const CONFIG_SCHEMA = {
     resolveChatId before the line is said, so the being's mouth can say it in
     its own room. Unset (or empty): nothing is posted, the notice stays in the
     daemon log. Operator alerts are NOT sent here; they stay on the Self chat.
+  `,
+
+  language: `
+    The language pack of the node's system messages (see system_messages): the file
+    config/locales/<language>.yaml shipped in the repo, e.g. es_VE. Unset = en_US. A pack holds a
+    system_messages: block with the same keys and exactly the same {placeholders} as en_US; a key it
+    lacks falls back to en_US. An unknown language (no such file) REFUSES the config: boot fails, a
+    changed config.yaml is refused with config_refused and the running config stays. Hot: no restart.
+    Not the language a being replies in, not the time zone.
+    PER CONVERSATION (not wired yet): the config resolver already layers config.yaml < conversations.yaml
+    < rooms.yaml for any key, but the log lines are rendered with the NODE config.
+
+    EXAMPLE:  language: es_VE
+  `,
+
+  system_messages: `
+    THE TEXT OF EVERY LINE THE NODE POSTS TO ITS LOG CHANNEL (log_to_group; admin_channel
+    when that is unset), one key per kind of line. Operator An: "keep all eGPT log
+    messages customizable in config.yaml". Each value is a template: {placeholders}
+    are filled (src/tools/template.mjs fill; an unknown {x} stays as written, so a typo
+    shows), and the node's own name is part of the text where it is today ({node}).
+    UNSET = the text of the node's language pack (config/locales/<language>.yaml), else
+    en_US (config/locales/en_US.yaml, the texts listed below, byte for byte), so a node that
+    sets nothing sees nothing change. A BLANK string ("") = that line is not posted (at any
+    of the three rungs; the same rule as compaction_warn_notice). A line built from many optional parts is templated by its
+    frame; the assembled body arrives as {details}.
+
+    The pre-compaction notice and alert BODIES stay the top-level
+    compaction_warn_notice / compaction_alert_notice; their frame is compaction_frame.
+
+    Lifecycle lines (going_down, started, back_up, pending_updates) go to the announce
+    chat AND to log_to_group: one template shapes both, and a blank one posts to neither.
+    The daemon (src/daemon-runtime.mjs) posts nothing itself: it writes the outcome and
+    note that the spine puts into {details} of back_up.
+
+    KEYS (default text, then placeholders):
+      command_audit
+        "{command} in {chat} by {sender}{details}"
+        {command}  the command, /name, or alias 'x' → /name; never its arguments
+        {chat}  the conversation it was typed in
+        {sender}  who typed it
+        {outcome}  what a silent handler reports (/end); may be empty
+        {details}  ' → {outcome}', or empty
+      going_down
+        "↻ {kind}… (pid {pid})"
+        {kind}  the lifecycle command: /restart, /upgrade, /upgrade full, /rewind, /standdown
+        {pid}  the process that is going down
+      started
+        "✅ egpt started ({sha}) pid {pid}{details}"
+        {sha}  the commit the node came up on
+        {pid}  the new process
+        {subject}  the commit's subject line
+        {details}  blank line + {subject}, or empty
+      back_up
+        "✅ egpt back up! ({head}) {pids}{details}"
+        {head}  the commit, or 'old → new' when it changed
+        {pids}  'pid N', or 'pid old → new'
+        {kind}  the lifecycle command that led here; may be empty
+        {outcome}  what /upgrade or /rewind did, from the daemon; may be empty
+        {note}  the daemon's ⚠️ paragraph (a recovery, a migration that needs the operator); may be empty
+        {subject}  the commit's subject line
+        {details}  ' — {kind}: {outcome}', then the ⚠️ {note} paragraph, then the {subject} paragraph; each only when present
+      pending_updates
+        "⬆ pending: {details}{ask}"
+        {details}  what is pending, joined with " · "
+        {ask}  '. Apply now?' when a human still has to type something, else empty
+      egpt_update_notice
+        "⬆ {node} · {details}"
+        {node}  this node's name (node_name)
+        {details}  eGPT N new commits on <branch> (from → to): <subjects> — what happens next
+      egpt_update_stuck
+        "⬆ {node} · {details}"
+        {node}  this node's name (node_name)
+        {details}  why the daemon cannot be renewed automatically
+      beeper_update_notice
+        "⬆ {node} · {details}"
+        {node}  this node's name (node_name)
+        {details}  Beeper <version> downloaded (running …) — what happens next
+      beeper_update_start
+        "🔄 {node} · Beeper {from} → {to} · restarting for update… {marker}"
+        {node}  this node's name (node_name)
+        {from}  the version before
+        {to}  the version after
+        {marker}  the tag the result line replaces this one by; keep it in the template, else the result is posted as a new line
+      beeper_update_result
+        "🔄 {node} · Beeper {from} → {to}{details}"
+        {node}  this node's name (node_name)
+        {from}  the version before
+        {to}  the version after
+        {details}  ' · restarted in N s · <connection> ✓ …', or ' · FAILED at <step>: <why>' …
+      beeper_update_refused
+        "{node} · {details}"
+        {node}  this node's name (node_name)
+        {details}  why an automatic Beeper update did not start
+      beeper_connection_gone
+        "{node} · ⚠ Beeper connection '{connection}' has answered on no port for {minutes} min — no install answers its token (Beeper not running, a service that can no longer log on, or a revoked token)"
+        {node}  this node's name (node_name)
+        {connection}  the connection name
+        {minutes}  how long it has been silent
+      beeper_connection_back
+        "{node} · ✓ Beeper connection '{connection}' answers again ({url})"
+        {node}  this node's name (node_name)
+        {connection}  the connection name
+        {url}  where it answers
+      media_flood
+        "{node} · {details}"
+        {node}  this node's name (node_name)
+        {details}  the new-chat burst notice
+      send_rate_guard
+        "{node} · send-rate guard paused {chat} — {why}"
+        {node}  this node's name (node_name)
+        {chat}  the chat that was paused
+        {why}  what tripped the guard
+      lag_probe
+        "{node} · {details}"
+        {node}  this node's name (node_name)
+        {details}  the lag / recovered / sleep report
+      undelivered
+        "{node} · ⚠ {what}{being} not delivered to {title}{chat} — {reason}"
+        {node}  this node's name (node_name)
+        {what}  opener, reply, limb …
+        {being}  ' (handle)' of the being sending, or empty
+        {title}  '"name" ' of the chat when it has one, or empty
+        {chat}  the chat's id
+        {reason}  why it was not delivered
+      secret_changed
+        "🔐 {node} · secret {name} {action} by {who} ({kind})"
+        {node}  this node's name (node_name)
+        {name}  the secret (old → new for a rename); never its value
+        {action}  created | changed | renamed | forgot history
+        {who}  who saved it
+        {kind}  plain | encrypted | history
+      secret_opened
+        "🔐 {node} · secrets page opened by {who}'s link"
+        {node}  this node's name (node_name)
+        {who}  whose link was confirmed in the chat
+      public_error
+        "{being} in {chat}: {text}"
+        {being}  the public being
+        {chat}  the chat
+        {text}  the error line that would have gone to the chat
+      drain_waiting
+        "{node} · restart waiting {elapsed} for {details}. Send /restart force to proceed."
+        {node}  this node's name (node_name)
+        {elapsed}  how long the restart has waited
+        {details}  the turns and background work it waits for
+      config_refused
+        "{node} · config.yaml change refused, the running config stays: {error}"
+        {node}  this node's name (node_name)
+        {error}  why the new config.yaml was refused
+      background_unanswered
+        "{node} · {being} in {chat}: background task(s) {what} running {elapsed}, the being did not answer whether they are still needed."
+        {node}  this node's name (node_name)
+        {being}  the being's name
+        {chat}  the conversation
+        {what}  the background work
+        {elapsed}  how long it has run
+      login_captcha
+        "login {site}: a CAPTCHA is blocking sign-in — solve it in the brain Chrome, then re-run /login {site}. (screenshot {bytes}B captured; image delivery pending)"
+        (goes to captcha_channel (default admin_channel))
+        {site}  the site
+        {bytes}  the screenshot size
+      compacted
+        "🗜️ {who}{where} compacted its context{was}. The full history stays in its transcript.md."
+        {node}  this node's name (node_name)
+        {label}  the being's display name
+        {chat}  the conversation; may be empty
+        {tokens}  the size it was decided at, in tokens; may be empty
+        {who}  '{node} · {label}', or {label} alone
+        {where}  ' in {chat}', or empty
+        {was}  ' (was Nk tokens)', or empty
+      compaction_frame
+        "🗜️ {who}{where}: {text}"
+        (the frame of the pre-compaction warning and alert; their bodies stay compaction_warn_notice and compaction_alert_notice)
+        {node}  this node's name (node_name)
+        {label}  the being's display name
+        {chat}  the conversation; may be empty
+        {who}  '{node} · {label}', or {label} alone
+        {where}  ' in {chat}', or empty
+        {text}  compaction_warn_notice / compaction_alert_notice, already filled
+
+    EXAMPLE:  system_messages: { command_audit: "{sender}: {command} ({chat}){details}", lag_probe: "" }
   `,
 
   log_to_group: `
@@ -4046,6 +4327,35 @@ export const CONFIG_SCHEMA = {
     reply_in_side_group group: there it does nothing.
   `,
 
+  msg: `
+    /msg — "/<handle> msg <chat> <text>" posts <text> as that being into another chat of the node
+    (operator 2026-11-21; "Group/topic", name or slug, case- and accent-blind; a "quoted name" if it has
+    spaces). The text goes out exactly as written: no persona stamp, no signature (2026-11-25), and is
+    logged in that chat's transcript as the being's line. The operator's own typed line may reach any
+    chat or topic; anyone else's, and a being's own line, only a chat where the being already answers.
+    Never a chatbox visitor or the being's own chat. The same <chat> naming is used by a heartbeat's
+    to:.
+
+    DEFAULT true (on). false → /msg is refused ("off on this node"). Any other value leaves it on.
+
+    EXAMPLE
+      msg: false
+  `,
+
+  msg_approval: `
+    msg_approval — whether a being's /msg waits for the operator's yes. A being's "/<handle> msg <chat> <text>", as an
+    action in its reply or as its own signed line, is model-generated; with this on (the default) the node first asks in
+    the chat the being wrote it in ("✋ <being> → <chat>: <text> — send it? reply yes / no", the same countdown as the
+    ingest box's questions, ingest.ttl_ms). A node owner answers: a reply to the question, or a reaction on it. Yes
+    sends the text as written (its own-line /media files from the being's own folder), no drops it, running out of time
+    expires it. The operator's own typed "/<handle> msg" is never asked.
+
+    DEFAULT true. false → a being's /msg is sent at once, no question. Any other value leaves the question on.
+
+    EXAMPLE
+      msg_approval: false
+  `,
+
   reply_in_side_group: `
     The automatic side group (operator 2026-10-18). Set it on ONE conversation's OWN entry in
     config/conversations.yaml, or in config/config.yaml as the node's default (2026-11-02). On a side
@@ -4122,12 +4432,25 @@ export const CONFIG_SCHEMA = {
     cooling timer re-arms on every turn and a busy conversation would otherwise
     never reach quiet.
 
+    EVERY KEY works at all three tiers, resolved most specific first: the
+    conversation's own compaction: block (conversations.yaml), then
+    agents.<being>.conversation_defaults.compaction, then this node block.
+    An unusable value at a tier falls through to the next tier, then the default.
+
+    SIZES (ratio, critical_ratio, warn_gap) read as a share of the window or as
+    tokens: 0.2 or "20%" is a share; "100k", "1.5m" or an integer above 1 such as
+    100000 is tokens, converted by the conversation's resolved window (its model's,
+    or context_window). Booleans, zero, negatives and garbage are rejected; so are
+    tokens at or above the window (they could never fire). warn_gap alone accepts 0.
+    DURATIONS (cooling, alert_before): "3h", "90m", "30s", "1h30m", or a bare
+    number of ms.
+
     KEYS:
       enabled
         DEFAULT: on; false disables.
       ratio
-        DEFAULT: 0.20 — compact once the session passes this fraction of the
-        context window. This is the COMPACT threshold; warn_gap below sets a
+        DEFAULT: 0.20 — compact once the session passes this share of the
+        context window (a size, see above; "400k" on a 1M window = 0.4). This is the COMPACT threshold; warn_gap below sets a
         second, lower WARN threshold a few % under it.
       warn_gap
         DEFAULT: 0.03 (operator 2026-10-08). The WARN threshold sits this fraction
@@ -4139,12 +4462,23 @@ export const CONFIG_SCHEMA = {
         context compacts. Per-being/room overridable, same place as ratio. A
         non-negative number (0 = warn coincides with compact, i.e. no early warning);
         booleans and negatives are rejected and fall back to the default.
+      cooling
+        DEFAULT: 2m — quiet period after the last reply before the size check
+        runs. A duration ("3h", "90m", "30s", "1h30m", or ms). Wins over cooling_ms
+        when both are set.
       cooling_ms
-        DEFAULT: 120000 — quiet period after the last reply before the size
-        check runs.
+        The same in ms (120000 = the default), still read; cooling wins.
+      alert_before
+        DEFAULT: unset — no alert. A duration. When a cooling timer is armed, a
+        second timer fires alert_before ahead of it and, if the session is then over
+        the warn threshold (a compaction is due), the log channel gets
+        compaction_alert_notice ("compaction in 10m"). A new turn cancels it and it
+        re-arms with the cooling timer, so one alert per armed timer. Not posted on
+        the critical_ratio no-wait path, and never when alert_before >= cooling.
+        e.g. compaction: { ratio: 400k, critical_ratio: 800k, cooling: 3h, alert_before: 10m }
       critical_ratio
         DEFAULT: unset — disabled, and the cooling wait is the only trigger.
-        When set, a session ALREADY past this (higher) fraction of the window is
+        When set (a size), a session ALREADY past this (higher) share of the window is
         compacted with NO wait at all. The cooling timer is re-armed on every
         turn, so a conversation that never goes quiet never compacts — and
         overshooting is not "compacted late", it is LOST: brainpool's overflow
@@ -4153,7 +4487,8 @@ export const CONFIG_SCHEMA = {
         cooling check it runs after every turn.
       context_window
         Override the per-model window token count.
-        DEFAULT: windowForModel(model)
+        DEFAULT: windowForModel(model) — haiku, sonnet and opus 1,000,000; any
+        other model 200,000.
       handoff_prompt
         GRACEFUL COMPACTION, step ① (operator 2026-10-04; moved to the WARN threshold
         2026-10-08). An instruction given to the being on its OWN warm session at the
@@ -4190,6 +4525,21 @@ export const CONFIG_SCHEMA = {
         compacts at the next quiet tick past the warn threshold. A failed or empty
         handoff turn waits for ratio. false = compact only at ratio. critical_ratio is
         unaffected.
+  `,
+
+  compaction_alert_notice: `
+    The PRE-COMPACTION alert posted to the log channel (same path and "node · chat"
+    signature as compaction_warn_notice) compaction.alert_before ahead of the
+    cooling timer firing, when a compaction is due. Example line:
+    "🗜️ HQ · ana in Team: compaction in 10m".
+
+    PLACEHOLDERS:
+      {agent}    the being's handle
+      {chat}     the conversation's name
+      {in}       time left, e.g. 10m
+      {percent}  current fullness = round(tokens / window * 100)
+
+    DEFAULT: unset — "compaction in {in}". A blank string SKIPS the alert.
   `,
 
   compaction_warn_notice: `

@@ -10,7 +10,7 @@
 // with a short note.
 import { lifecycleExit, lifecycleForce } from './ingest.mjs';
 import { isAutoMode, AUTO_MODES, DEFAULT_AUTO_MODE } from '../auto-mode.mjs';
-import { patchBeing, patchContact, deleteBeing, getContact, getBeing, recordThread, forkContact, forkKeyOf, stampThreadId, aliasContact, dropContact, aliasTargetOf, residentsOf, defaultBeingOf, setAliasMouthChat, slugDir, statsPath, conversationPathOf, seedIdentityLayers, skeletonIdentityFiles, slugSuffix, rollTranscript, fixedSlugFor, mutateState, DETERMINISTIC_MODEL, DETERMINISTIC_EFFORT, DEFAULT_ALLOWED_TOOLS, LOBBY_SLUG } from '../conversations-state.mjs';
+import { patchBeing, patchContact, deleteBeing, getContact, getBeing, recordThread, forkContact, forkKeyOf, stampThreadId, aliasContact, dropContact, aliasTargetOf, residentsOf, answersIn, resolveTarget, MSG_SKIP_SURFACES, defaultBeingOf, setAliasMouthChat, slugDir, statsPath, conversationPathOf, seedIdentityLayers, skeletonIdentityFiles, slugSuffix, rollTranscript, fixedSlugFor, mutateState, DETERMINISTIC_MODEL, DETERMINISTIC_EFFORT, DEFAULT_ALLOWED_TOOLS, LOBBY_SLUG } from '../conversations-state.mjs';
 import { stripFrontMatter } from '../transcript-meta.mjs';
 // WHERE A SANDBOXED BEING'S CLI STORE LIVES — the ONE formula, taken from the module that
 // CREATES it (src/sandbox-cli-session.mjs) rather than rebuilt here, so the two verbs that retire
@@ -46,7 +46,8 @@ import { sanitizeName, sanitizeSlug } from '../sanitize.mjs';
 import { loadAdapters as defaultLoadAdapters, matchAdapter } from '../adapters/registry.mjs';
 import { agentPaths } from '../mesh/relay.mjs';
 import { compactionTargets, dueForCompaction, windowForModel, compactionPolicy, compactionOverrideOf, findSessionFile } from '../tools/compact-being.mjs';
-import { fill } from '../tools/template.mjs';
+import { fill, logLine } from '../tools/template.mjs';
+import { SECRET_NAME_RE } from '../secrets.mjs';
 import { compactionRatio } from './compaction.mjs';
 import { NODE_FILE, REGISTRY_FILE, parseEntityConfig } from './config-resolver.mjs';
 import { CONFIG_YAML_PATH, writeConfigKey, beeperBlockOf } from '../tools/config-io.mjs';
@@ -196,62 +197,6 @@ function humanizeUptime(sec) {
   return `${s}s`;
 }
 
-// Resolve a target chat for `/agents=<slug> …`/`/status <fragment>` (so the operator can name
-// a remote chat from the Self DM — was /e auto <mode> <target>'s resolver before /e's whole
-// family retired 2026-08-15; /agents' `=<slug>` binding reuses this SAME function verbatim).
-// A verbatim @jid / room-id is used as-is;
-// otherwise a fuzzy slug/name fragment is matched against contacts. The command's
-// OWN surface is searched first (unchanged behavior on a hit there — same-surface
-// always wins, even when other surfaces also match); only when the own surface has
-// ZERO hits does this fall through to every OTHER known surface (operator 2026-07-05:
-// naming a telegram chat from the whatsapp Self DM used to report "no chat matches" —
-// resolveTarget never looked past its own surface). The returned object always
-// carries the MATCHED `surface`, which may differ from the `surface` param, so
-// callers act on the right conversation instead of assuming their own ev.surface.
-// Conv-state only: the chat you'd set a mode for is one E has already seen, so it
-// is a contact.
-function fuzzyHits(state, surface, term) {
-  const bucket = state?.contacts?.[surface] ?? {};
-  const needle = term.toLowerCase();
-  const hits = [];
-  for (const [jid, entry] of Object.entries(bucket)) {
-    if (!entry || entry.aliasOf || !entry.slug) continue;
-    const name = String(entry.pushedName ?? entry.slug);
-    if (name.toLowerCase().includes(needle) || String(entry.slug).toLowerCase().includes(needle)) hits.push({ jid, name });
-  }
-  return hits;
-}
-
-function resolveTarget(state, term, surface) {
-  if (/[@!]|:beeper/.test(term)) {
-    // A verbatim jid must still be a chat E has seen — else patchContact silently
-    // no-ops (returns state unchanged) and we'd report a false "✅" for a typo'd or
-    // never-seen id. Resolve it through getContact so a bad id fails loudly here.
-    // Own surface first, then every other known surface in turn — first found wins
-    // (jids are surface-namespaced, so a cross-surface collision isn't a practical
-    // concern; no ambiguity handling needed here).
-    const c = getContact(state, surface, term);
-    if (c) return { jid: c.jid, name: c.slug, surface };
-    for (const s of Object.keys(state?.contacts ?? {})) {
-      if (s === surface) continue;
-      const oc = getContact(state, s, term);
-      if (oc) return { jid: oc.jid, name: oc.slug, surface: s };
-    }
-    return { error: `no chat matches "${term}" — E hasn't seen that chat id` };
-  }
-  const ownHits = fuzzyHits(state, surface, term);
-  if (ownHits.length === 1) return { ...ownHits[0], surface };
-  if (ownHits.length > 1) return { error: `"${term}" matches ${ownHits.length}: ${ownHits.slice(0, 6).map((h) => h.name).join(', ')} — be more specific` };
-  const crossHits = [];
-  for (const s of Object.keys(state?.contacts ?? {})) {
-    if (s === surface) continue;
-    for (const h of fuzzyHits(state, s, term)) crossHits.push({ ...h, surface: s });
-  }
-  if (!crossHits.length) return { error: `no chat matches "${term}" — try the exact name or its @jid` };
-  if (crossHits.length > 1) return { error: `"${term}" matches ${crossHits.length}: ${crossHits.slice(0, 6).map((h) => `${h.name} (${h.surface})`).join(', ')} — be more specific` };
-  return crossHits[0];
-}
-
 // A command reply must NEVER itself parse as a command (live incident 2026-07-25). isCommand
 // admits ANY operator line that starts with '/', and most replies here open with the command
 // they answer ("/status: no chat matches …"). On a shared Beeper account the sibling node sees
@@ -274,6 +219,8 @@ const PUBLIC_COMMANDS_DEFAULT = ['split', 'send', 'end', 'side'];
 const AGENTS_BARE_CMD = /^\/agents\s*$/i;
 // /<handle> super <message> (operator 2026-11-04): a turn of the chat's superintendent, agents.super.
 const SUPER_CMD = /^\/super\b/i;
+// The only commands a being's own signed line runs (commandOf reads them; isCommand holds each one's rule).
+const BEING_LINE_CMDS = new Set(['/super', '/msg']);
 const SUPER_BEING = 'super';
 // The public list's words for a reply mode; 'off' has none (that being is not listed).
 const PUBLIC_MODE_WORDS = {
@@ -500,7 +447,10 @@ export function createCommands({
   floodBan = null,                       // the media-flood auto-ban (src/flood-ban.mjs) — /unban clears, /bans lists; the SAME instance the bridges observe into. Null (standalone) → both commands say it isn't wired.
   background = null,                     // the node's background-work registry (src/spine/background.mjs) — the operator's bare /agents lists it
   beeperUpdate = null,                   // /update beeper (src/tools/beeper-update.mjs createBeeperUpdate); null → not wired here
+  secretLink = null,                     // /secret: the secrets page's link and confirm (http-secrets.mjs createSecretLink); null → not wired here
+  migrate = null,                        // /migrate: (args) => { exitCode, out, … } — boot wires daemon-runtime's runMigrationsChild (THE child-process helper the upgrade runs the runner through); null → not wired here
   send: rawSend,                         // (chatId, text) -> deliver a plain system reply
+  msgAsk = null,                         // /msg in a BEING's line: ({ ev, being, term, text, replyTo }) → { error } | { asked | sent, name } — boot's ask (the operator's yes first, msg_approval); null → delivered at once
   exit = (code) => process.exit(code),
   writeRewindTarget,
   seedOf = () => null,                   // (ev) → what a chat with no entry yet will be created with (boot: the one seed)
@@ -809,7 +759,7 @@ export function createCommands({
     if (!body.startsWith('/')) {
       // A being's line (node-signed), read past its stamp and frame: /super is the only command found there.
       const view = ev?.fromNode != null ? addressingView(ev).trim() : null;
-      const hit = view && parseBeingCommand(view)?.cmd === '/super' ? { body: view, alias: null } : aliasOf(ev, body);
+      const hit = view && BEING_LINE_CMDS.has(parseBeingCommand(view)?.cmd) ? { body: view, alias: null } : aliasOf(ev, body);
       if (!hit) return null;
       ({ body, alias } = hit);
     }
@@ -856,6 +806,8 @@ export function createCommands({
     if (!body.startsWith('/')) return false;
     const onConsole = surfaceOf(ev) === SHELL_SURFACE && COMMAND_SET.has(body.split(/\s/)[0].toLowerCase());
     if (ev?.commandBeing == null && !onConsole) return false;
+    // /msg is anyone's, a person's or a being's line alike, except from a chatbox (http, chat-edu).
+    if (/^\/msg\b/i.test(body)) return surfaceOf(ev) !== 'http';
     // A being's line runs /super, but never this node's own S's line (author exclusion).
     if (ev?.fromNode != null && SUPER_CMD.test(body)) return !(String(ev.fromBeing ?? '').toLowerCase() === SUPER_BEING && !fromOtherNode(cfg(), ev));
     if (isOperator(ev)) return true;
@@ -892,7 +844,10 @@ export function createCommands({
     // the audit stays metadata-only. A sink that ignores the 2nd arg (the standalone default) is
     // unaffected.
     const what = ev?.alias ? `alias '${ev.alias}' → /${cmd}` : `/${cmd}`;   // never the arguments
-    try { await logToGroup(`${what} in ${chat} by ${who}${outcome ? ` → ${outcome}` : ''}`, { key: ev?.msgHash ?? null }); }
+    // system_messages.command_audit; blank = no audit line.
+    const line = logLine(cfg(), 'command_audit', { command: what, chat, sender: who, outcome: outcome ?? '', details: outcome ? ` → ${outcome}` : '' });
+    if (!line) return;
+    try { await logToGroup(line, { key: ev?.msgHash ?? null }); }
     catch { /* fail-closed: a broken audit never breaks the command */ }
   };
   // THE WRAPPER around the dispatch: run the command, then emit the ONE audit line. A '/'-command the
@@ -1120,6 +1075,17 @@ export function createCommands({
       return;
     }
 
+    // /migrate [approve|decline <id[,id]>] — the operator's yes or no to the migrations that change
+    // operator-owned config (setup/migrate.mjs: PENDING APPROVAL), so nobody needs a shell. Bare: what is
+    // pending, approved and declined on THIS node. Operator-only, in the command gate (isCommand) and here.
+    const migrateMatch = /^\/migrate\b[ \t]*(.*)$/i.exec(line);
+    if (migrateMatch) return await migrateCmd(ev, migrateMatch[1].trim());
+
+    // /secret [name | confirm <code>] — the operator's secrets page: a link to a 15-minute session bound to this chat and
+    // to who asked (http-secrets.mjs); the page's one-time code, typed back here, activates it. Operator-only, in the command gate (isCommand) and here.
+    const secretMatch = /^\/secret\b[ \t]*(.*)$/i.exec(line);
+    if (secretMatch) return await secretCmd(ev, secretMatch[1].trim());
+
     // /split — /<handle> split [<name>] spins a side-group backed by a NEW, DIVERGING conversation (its
     // beings' threads are copied); /send — reply /send to a message in a side group to relay it back to
     // the original chat; /end — reply /end there to archive it and drop its mapping (operator
@@ -1138,6 +1104,9 @@ export function createCommands({
     if (splitMatch) { await splitGroup(ev); return; }
     const sendMatch = /^\/send\b[\s\S]*$/i.exec(line);
     if (sendMatch) { await sendToOriginal(ev); return; }
+    // /msg <target> <text> — a finished message into ANOTHER chat this being answers in (msgTo).
+    const msgMatch = /^\/msg\b[\s\S]*$/i.exec(line);
+    if (msgMatch) { return await msgTo(ev); }
     const endMatch = /^\/end\b[\s\S]*$/i.exec(line);
     if (endMatch) { return await end(ev); }   // end() returns its outcome string (archived / no-op) for the audit line
 
@@ -3952,6 +3921,10 @@ export function createCommands({
   // transcript (as /radio say's quick-reply does), then strips the node/bridge/persona wrap. Posts via the
   // account named by config.send.post_back_from ('primary' = the operator's own account, the DEFAULT;
   // 'secondary' = the mouth) — boot routes { via } to that connection's bridge.
+  // THE DELIVERY into another chat, shared by /send (as the operator, or the mouth) and /msg (as a being:
+  // `being` records it in the target's transcript as that being's line, the text exactly as given — boot).
+  const deliverTo = (chatId, text, { via = null, unsigned = false, being = null, surface = null } = {}) =>
+    forkBridge.postReply(chatId, text, null, { via, unsigned, ...(being ? { being, surface } : {}) });
   async function sendToOriginal(ev) {
     const surface = surfaceOf(ev);
     if (!loadState) return;                                // state not wired → silent
@@ -3997,9 +3970,46 @@ export function createCommands({
     // UNSIGNED (operator 2026-10-04): /send posts back AS THE OPERATOR — no node signature (no visible
     // 🏰 bridge close, no invisible node tag). Routed into the SAME .send via skipSignature, so the
     // relay's sent id is still tracked for echo-dedup (beeper.mjs _sentIds) and this node won't re-ingest it.
-    const posted = await forkBridge.postReply(originalChatId, prefix + cleaned, null, { via, unsigned: !member });
+    const posted = await deliverTo(originalChatId, prefix + cleaned, { via, unsigned: !member });
     if (!posted) { await send?.(ev.chatId, '/send: could not post to the original chat'); return; }
     onLog(`/send: ${ev.chatId} -> original ${originalChatId} via ${via} (message ${ev.replyToId}; origin ${prefix ? 'named' : 'omitted'})`);
+  }
+
+  // /msg <target> <text> (operator 2026-11-21): post <text> as this command's being into another chat of this node.
+  // <target> = the first word, or a "quoted name"; the text is the rest, line breaks kept. The target resolves as
+  // /agents=<slug> does (resolveTarget: name, slug or Group/topic, case- and accent-blind; ambiguity lists the
+  // matches, nothing is sent), never a chatbox visitor or a being's own chat. Any other chat only where the being
+  // already answers (residentsOf — the conversation's own agents); the operator's own typed line may reach any chat.
+  // A being's line is never his: it arrives on the node's own account, which isOperator reads as the operator's.
+  // The text goes out exactly as written (boot's postReply: no stamp, no signature). config.msg: false turns it off.
+  // The operator's own typed line sends at once. A being's node-signed line (the same /msg a being's reply carries as an
+  // action, reply-actions) only ASKS: the operator answers yes / no in the chat (msgAsk; config msg_approval: false skips it).
+  async function msgTo(ev) {
+    const refuse = async (why) => { await send?.(ev.chatId, `/msg: ${why}`); return `refused — ${why}`; };
+    if (cfg().msg === false) return refuse('off on this node (msg: false)');
+    const m = /^\/msg\b[ \t]*(?:"([^"]+)"|\u201c([^\u201d]+)\u201d|(\S+))(?:[ \t]*\r?\n|[ \t]+)?([\s\S]*)$/i.exec(String(ev.body ?? '').trim());
+    const term = (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+    const text = (m?.[4] ?? '').trim();
+    if (!term || !text) return refuse(`say where and what: ${hintOf('msg', ev)} <chat> <text> (a "quoted name" if it has spaces)`);
+    if (!loadState) return refuse('no state');
+    if (surfaceOf(ev) === 'http') return refuse('not from a chatbox');
+    const state = await loadState();
+    const hit = resolveTarget(state, term, surfaceOf(ev), { skip: MSG_SKIP_SURFACES });
+    if (hit.error) return refuse(hit.error);
+    if (hit.jid === ev.chatId) return refuse('that is this chat');
+    const being = ev.commandBeing;
+    const operatorsOwn = ev.fromNode == null && isOperator(ev);
+    if (!being || (!operatorsOwn && !answersIn(getContact(state, hit.surface, hit.jid)?.entry, being))) return refuse(`${being ?? 'it'} does not answer in ${hit.name}`);
+    // A being's line is model-generated: it asks the operator first (boot's msgAsk; config msg_approval false sends at once).
+    if (ev.fromNode != null && msgAsk) {
+      const r = await msgAsk({ ev, being, term, text, replyTo: ev.msgId ?? null });
+      if (r.error) return refuse(r.error);
+      return r.sent ? `sent to ${r.name}` : `asked the operator — ${being} → ${r.name}`;
+    }
+    const posted = await deliverTo(hit.jid, text, { being, surface: hit.surface });
+    if (!posted) return refuse(`could not post to ${hit.name}`);
+    await send?.(ev.chatId, `sent to ${hit.name}`);
+    return `sent to ${hit.name}`;
   }
 
   // /end (anyone in a join/split group REPLIES /end there): archive the group and drop its mapping so
@@ -4309,6 +4319,60 @@ export function createCommands({
     try { newId = await client.openTab(m.url); } catch (e) { await send?.(ev.chatId, `/activate: failed — ${e?.message ?? e}`); return; }
     await room.setMember({ ...m, targetId: newId });   // spread keeps state/adapter/url; targetId refreshed
     await send?.(ev.chatId, `reopened ${m.url} · tab ${newId ?? '?'} · active`);
+  }
+
+  // /secret [name] — the link to the secrets page (a session of 15 minutes: several saves), nothing secret in the reply.
+  // /secret confirm <code> — the page's one-time code, typed in THIS chat by the operator who asked for the link.
+  async function secretCmd(ev, rest) {
+    if (!isOperator(ev)) { await send?.(ev.chatId, '/secret is operator-only'); return 'not operator'; }
+    if (!secretLink) { await send?.(ev.chatId, 'the secrets page is not wired on this node'); return 'not configured'; }
+    const operator = ev.senderId ?? '';
+    const confirm = /^confirm\b[ \t]*(.*)$/i.exec(rest);
+    if (confirm) {
+      const r = secretLink.confirm({ chatId: ev.chatId, operator, code: confirm[1].trim() });
+      await send?.(ev.chatId, r.ok ? 'secrets page confirmed: it is open in your browser now' : `secrets: ${r.error}`);
+      return r.ok ? 'confirmed' : 'refused';
+    }
+    if (rest && !SECRET_NAME_RE.test(rest)) { await send?.(ev.chatId, `usage: ${hintOf('secret [name]', ev)} · ${hintOf('secret confirm <code>', ev)} (a name: letters, digits, . _ -)`); return; }
+    const http = cfg().limbs?.http;
+    let r;
+    try {
+      r = await secretLink.open({ who: ev.senderName || ev.senderId || 'operator', operator, chatId: ev.chatId, name: rest, publicUrl: http?.public_url, path: String(http?.ayde?.path ?? '/ayde').replace(/^\/+|\/+$/g, '') });
+    } catch (e) { await send?.(ev.chatId, `secrets: no link: ${e?.message ?? e}`); return 'failed'; }
+    await send?.(ev.chatId, `secrets: ${r.url}\nvalid until ${new Date(r.expires).toISOString().slice(11, 16)} UTC (15 minutes, as many saves as you like). Open it, then type ${hintOf('secret confirm <the code on the page>', ev)} here; until then it accepts nothing. If the page says not found, someone else opened it first: ask again.`);
+    return 'link';
+  }
+
+  // /migrate — shells out to the node's own runner with --dry-run (the list), --approve or --decline
+  // (migrate, above); the runner validates the ids, this only keeps a typo from becoming a flag.
+  async function migrateCmd(ev, rest) {
+    if (!isOperator(ev)) { await send?.(ev.chatId, '/migrate is operator-only'); return 'not operator'; }
+    if (!migrate) { await send?.(ev.chatId, 'migrations are not wired on this node'); return; }
+    const [verb, ...more] = rest.split(/\s+/).filter(Boolean);
+    const ids = more.join(',').split(',').filter(Boolean);
+    const usage = `usage: ${hintOf('migrate', ev)} — list · ${hintOf('migrate approve <id[,id]>', ev)} · ${hintOf('migrate decline <id[,id]>', ev)} (ids: 0025, or 0025,0028,0029)`;
+    if (verb && (!['approve', 'decline'].includes(verb.toLowerCase()) || !ids.length || ids.some((i) => !/^\d{4}(-[a-z0-9-]+)?$/.test(i)))) { await send?.(ev.chatId, usage); return; }
+    if (!verb) {
+      const r = await migrate(['--dry-run']);
+      if (r.exitCode !== 0) { await send?.(ev.chatId, `migrations: ${r.failedId ? `${r.failedId} FAILED: ` : ''}${r.reason ?? `the runner exited ${r.exitCode}`}`); return 'failed'; }
+      const nums = (re) => [...r.out.matchAll(re)].map((m) => m[1]);
+      const list = (xs) => (xs.length ? xs.join(', ') : 'none');
+      await send?.(ev.chatId, [
+        'migrations on this node:',
+        `pending approval: ${r.pendingApproval.length ? r.pendingApproval.map((a) => `${a.id}${a.quiet ? ' [quiet: newer applied]' : ''} (${a.summary})`).join('; ') : 'none'}`,
+        `approved: ${list(nums(/^\s+(\d{4})\S*\s+done \(applied by operator/gm))}`,
+        `declined: ${list(nums(/^\s+(\d{4})\S*\s+done \(declined/gm))}`,
+        `pending, runs at the next upgrade: ${list(nums(/^\s+(\d{4})\S*\s+PENDING - /gm))}`,
+      ].join('\n'));
+      return 'list';
+    }
+    const r = await migrate([`--${verb.toLowerCase()}`, ids.join(',')]);
+    if (r.exitCode !== 0 && r.exitCode !== 2 && r.exitCode !== 3) { await send?.(ev.chatId, `/migrate ${verb.toLowerCase()}: ${r.failedId ? `migration ${r.failedId} FAILED: ` : ''}${r.reason}`); return 'failed'; }
+    const wanted = new Set(ids.map((i) => i.slice(0, 4)));
+    const done = [...r.out.matchAll(/^\s+(\d{4})\S*\s+(APPLIED|DECLINED).*$/gm)].filter((m) => wanted.has(m[1])).map((m) => m[0].trim());
+    const left = r.pendingApproval.map((a) => a.id);
+    await send?.(ev.chatId, [...(done.length ? done : [`${ids.join(', ')}: nothing ran`]), ...(left.length ? [`still pending approval: ${left.join(', ')}`] : [])].join('\n'));
+    return verb.toLowerCase();
   }
 
   // /bans — the media-flood auto-bans currently active across every chat (src/flood-ban.mjs).

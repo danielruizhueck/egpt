@@ -83,6 +83,7 @@ limbs:
   #   port: 23480                   # REQUIRED; bind defaults to 127.0.0.1 (the website's server proxies the path)
   #   # path: /chat                 # endpoints and widget.js under <path>/<client>/
   #   # trust_proxy: false          # true: the visitor's address is the last X-Forwarded-For entry
+  #   # public_url: https://example.org   # optional: /<handle> secret links to <public_url><ayde path>/secret/<session>; unset: a temporary tunnel
   #   # ayde: { on: false, path: /ayde, public_max_level: team, scope: [] }   # true: the team's read-only EGPT_HOME browser (node setup/ayde-user.mjs add <user> <level>)
   #   #                               # public_max_level: the highest level a login opens through the proxy (X-Forwarded-For): team | devs | admin | root
   #   #                               # scope: the conversations below root reads, by chat id; none: nothing. Each entry:
@@ -90,10 +91,11 @@ limbs:
   #   chatboxes: [ mysite ]         # each one a top-level block below (mysite:); the older clients: { mysite: {...} } map still works
 
 # mysite:                           # a chatbox named in limbs.http.chatboxes: its keys and its UI strings, flat
-#   # url: mysite                   # its id: /chat/mysite/widget.js, chat ids http:mysite-<sid>; default the block's name
+#   # client_name: mysite           # its id: /chat/mysite/widget.js, chat ids http:mysite-<sid>; default the block's name (url: the old name, still read)
 #   being: e                        # the agent that answers; any visitor wakes it in its own session
 #   # seed: desks/mysite            # copied once into each new session's folder (relative: under EGPT_HOME)
 #   # card_claims: [cuentas]          # signed claims also kept on the card (desktop/user.json), refreshed when they change
+#   # before_line: { command: [/opt/acme/refresh.sh, "{folder}"], timeout_ms: 8000, fail_text: "Try again in a moment." }   # run before each visitor line; nonzero = the being says fail_text instead
 #   # allowed_origins: []           # CORS; empty = same-origin only
 #   # title: "Chat"
 #   # intro: "¡Hola!"               # the panel's first line; placeholder, send, end, ... (every UI string) override the Spanish defaults here too
@@ -107,6 +109,7 @@ limbs:
 #   # team_name: "Equipo"           # the team's name in the widget
 #   # topic_title: "{title} · {sid}"  # also {abrin} {user_type} {short_name} {username}, any {<claim>}
 #   # chat_title: "{abrin} · {short_name} · {username}"   # a signed chat's name in /ayde's lists, like topic_title: any {<claim>} (default as shown)
+#   # unique_title: false           # true: a chat_title another chat holds is refused (409 title_taken) instead of taking the chat id tail; only with a unique claim in chat_title, e.g. {username}
 #   # chat_subtitle: "{user_type}"  # and its line under the title
 #   # session_days: 365             # idle days before a session expires; also /ayde's "active" window: a chat is active while its last line is this recent
 #   # identity: { mode: off, required: [abrin, username], key: [abrin, username] }   # mode off | optional | required: a signed user (secrets/chatbox-mysite.key); required: claims a token must carry; key: the claims that are the identity; its text: strings: { identity: "..." }
@@ -319,6 +322,10 @@ agents:
 #   - repos: C:/Users/you/src     # mounted as ~/repos
 # outbox_targets:                 # where a room's outbox/ may drain; the room picks one by name (outbox_to:)
 #   my-drive: G:/My Drive/shared
+#   web-drive: rclone:myremote:shared   # a folder reached through rclone, for a node with no mount of it
+# rclone:                         # how the spine runs rclone for an rclone: outbox target; both keys optional
+#   bin: /usr/local/bin/rclone    # unset = rclone on PATH
+#   config: /home/you/rclone.conf # unset = rclone's own default config file
 # sandbox_oauth_token: ""         # Claude token for sandboxed turns; unset = secrets/claude-oauth.token
 
 # --- Owners (who may command this node, and whom its beings answer) ---------
@@ -341,6 +348,12 @@ networks:
   signal:   { admin_chat_ids: [] }
 # commands anyone in a chat may run; a chat's own conversations.yaml list replaces it
 # public_commands: [split, send, end, side]
+
+# /<handle> msg <chat> <text> posts <text> as written, as that being, into another chat (the operator's own line: any
+# chat; else one it already answers in); false = refused
+# msg: true
+# a being's /msg (its reply's action or its signed line) first asks in the chat; an owner's yes / no (a reply or a reaction) sends or drops it
+# msg_approval: true
 
 # group chats reply in their "SI+<group>" side group unless their conversations.yaml entry says
 # otherwise; never a 1:1 or Telegram. Unset = off (config-schema reply_in_side_group)
@@ -383,6 +396,14 @@ networks:
 #   whatsapp:                       # surface -> chat id, as in conversations.yaml
 #     AbCdEfGhIjKlMnOpQrSt: { message: "This group moved to Telegram: https://t.me/..." }
 #     ZyXwVuTsRqPoNmLkJiHg: {}      # closed, silent
+
+# beings on OTHER nodes that may use a chat's browser here, over an ssh forward of shell.port (always boxed; read fresh per handshake)
+# remote_beings:
+#   ekg:                            # the name the audit line shows ("via remote ekg")
+#     being: egpt                   # the local being it stands in for
+#     surface: telegram             # and the chat whose browser group it gets
+#     slug: An
+#     token_file: secrets/remote-beings/ekg.token   # relative to EGPT_HOME; 32+ chars
 
 # --- Transcription: a standalone LAN service ---------------------------------
 # By default eGPT launches a whisper-server to transcribe audio notes
@@ -502,7 +523,11 @@ networks:
 #   idle_ttl: 15m                 # idle timer, every conversation; unset = off (default), -1 = never, 0 = at turn end
 #   idle_ttl_by_class: { chatbox: 15m }   # idle timer per class: chatbox, conversation, sibling, resident, system; unset = off (default)
 #   # keep: true                  # per conversation (its conversations.yaml entry or folder config.yaml): never evicted
-# compaction: { enabled: true, ratio: 0.20, cooling_ms: 120000 }
+# compaction: { enabled: true, ratio: 0.20, cooling: 2m }
+# Sizes (ratio, critical_ratio, warn_gap) are a share of the window (0.2, "20%") or tokens ("100k", "1.5m", 100000;
+# must be below the window). Durations (cooling, alert_before): "3h", "90m", "30s", "1h30m" or ms; cooling_ms is still read.
+# Every key works at all three tiers: this block, agents.<being>.conversation_defaults.compaction, and a conversation's own compaction:.
+# compaction: { ratio: 400k, critical_ratio: 800k, cooling: 3h, alert_before: 10m }   # alert_before: unset = no alert
 # Graceful compaction (all OPTIONAL; unset = today's behavior - no handoff turn, re-feed with no
 # welcome). {agent} is replaced with the being's handle, {YYMMDD-HHMM} with the warn's local time
 # (one stamp, so prompt, notice and welcome name the same file). Full reference: config/config-schema.mjs.
@@ -518,6 +543,41 @@ networks:
 # The PRE-COMPACTION admin notice, posted ONCE at the WARN threshold (top-level, not under compaction).
 # {agent} the being's handle, {percent} how full the conversation is, {path} the handoff file; unset falls back to this same default; blank disables it.
 # compaction_warn_notice: "the conversation is at {percent}%, handoff being written, compaction next. you can read the handoff here: {path}"
+# The PRE-COMPACTION alert, posted alert_before ahead of the cooling timer when a compaction is due (top-level). {agent}, {chat}, {in} time left, {percent}; unset = "compaction in {in}"; blank disables it.
+# compaction_alert_notice: "compaction in {in}"
+# language: es_VE                     # the pack of system_messages texts: config/locales/<language>.yaml (en_US, es_VE); unset = en_US; an unknown one refuses the config. Hot. Rendered with the node config (a per-conversation language is not wired yet).
+# EVERY LINE THE NODE POSTS TO ITS LOG CHANNEL (log_to_group, else admin_channel), one key per kind. Lookup: system_messages.<kind> here, else the `language` pack, else en_US;
+# the en_US texts are shown below (they live in config/locales/en_US.yaml);
+# a blank string "" = that line is not posted; {placeholders} are filled, the node's name is {node}. A line built from many parts is templated by its
+# frame, the assembled body being {details}. The compaction bodies stay compaction_warn_notice / compaction_alert_notice (above); their frame is compaction_frame.
+# going_down / started / back_up / pending_updates also go to the announce chat: one template, both places. Placeholders per key: config/config-schema.mjs, MANUAL.md.
+# system_messages:
+#   command_audit: "{command} in {chat} by {sender}{details}"   # {command} {chat} {sender} {outcome} {details}
+#   going_down: "↻ {kind}… (pid {pid})"   # {kind} {pid}
+#   started: "✅ egpt started ({sha}) pid {pid}{details}"   # {sha} {pid} {subject} {details}
+#   back_up: "✅ egpt back up! ({head}) {pids}{details}"   # {head} {pids} {kind} {outcome} {note} {subject} {details}
+#   pending_updates: "⬆ pending: {details}{ask}"   # {details} {ask}
+#   egpt_update_notice: "⬆ {node} · {details}"   # {node} {details}
+#   egpt_update_stuck: "⬆ {node} · {details}"   # {node} {details}
+#   beeper_update_notice: "⬆ {node} · {details}"   # {node} {details}
+#   beeper_update_start: "🔄 {node} · Beeper {from} → {to} · restarting for update… {marker}"   # {node} {from} {to} {marker}
+#   beeper_update_result: "🔄 {node} · Beeper {from} → {to}{details}"   # {node} {from} {to} {details}
+#   beeper_update_refused: "{node} · {details}"   # {node} {details}
+#   beeper_connection_gone: "{node} · ⚠ Beeper connection '{connection}' has answered on no port for {minutes} min — no install answers its token (Beeper not running, a service that can no longer log on, or a revoked token)"   # {node} {connection} {minutes}
+#   beeper_connection_back: "{node} · ✓ Beeper connection '{connection}' answers again ({url})"   # {node} {connection} {url}
+#   media_flood: "{node} · {details}"   # {node} {details}
+#   send_rate_guard: "{node} · send-rate guard paused {chat} — {why}"   # {node} {chat} {why}
+#   lag_probe: "{node} · {details}"   # {node} {details}
+#   undelivered: "{node} · ⚠ {what}{being} not delivered to {title}{chat} — {reason}"   # {node} {what} {being} {title} {chat} {reason}
+#   secret_changed: "🔐 {node} · secret {name} {action} by {who} ({kind})"   # {node} {name} {action} {who} {kind}
+#   secret_opened: "🔐 {node} · secrets page opened by {who}'s link"   # {node} {who}
+#   public_error: "{being} in {chat}: {text}"   # {being} {chat} {text}
+#   drain_waiting: "{node} · restart waiting {elapsed} for {details}. Send /restart force to proceed."   # {node} {elapsed} {details}
+#   config_refused: "{node} · config.yaml change refused, the running config stays: {error}"   # {node} {error}
+#   background_unanswered: "{node} · {being} in {chat}: background task(s) {what} running {elapsed}, the being did not answer whether they are still needed."   # {node} {being} {chat} {what} {elapsed}
+#   login_captcha: "login {site}: a CAPTCHA is blocking sign-in — solve it in the brain Chrome, then re-run /login {site}. (screenshot {bytes}B captured; image delivery pending)"   # {site} {bytes}
+#   compacted: "🗜️ {who}{where} compacted its context{was}. The full history stays in its transcript.md."   # {node} {label} {chat} {tokens} {who} {where} {was}
+#   compaction_frame: "🗜️ {who}{where}: {text}"   # {node} {label} {chat} {who} {where} {text}
 # loop_guard:                         # both loop limits, one block (config/config-schema.mjs: loop_guard)
 #   inbound: { turns: 6, window: 2 }    # loop-breaker, two triggers: RATE (N non-human turns within `window` MINUTES) and REPETITION (the same line 3× in 10 min, or A,B,A,B). A human msg resets both; a pause is announced in the chat with `resume`. -1 turns = off, -1 window = pure consecutive count
 #   outbound: { messages: 18, window_ms: 10000, edits: 4000, chat_messages: 5, chat_window_ms: 3000, chat_similar_count: 5, chat_similar_window_ms: 2000, chat_similar_ratio: 0.85, chat_burst_count: 10, chat_burst_window_ms: 2000 }   # outbound ceiling: an over-ceiling emit STOPS the node; a chat with 5 near-identical / 10 any sends in 2s, or 5 per 3s twice running, is PAUSED; <=0 = that rule off

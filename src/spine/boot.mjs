@@ -8,9 +8,10 @@
 // the claude session factory, conv-state IO), so boot() itself is testable
 // end-to-end against fakes — the real services + real warm pool, fakes only at
 // the transport + process boundary (tests/spine-boot.test.mjs).
+import { existsSync } from 'node:fs';
 import { readFile, writeFile, mkdir, unlink, readdir, rename, stat } from 'node:fs/promises';
 import { join, basename, extname, isAbsolute } from 'node:path';
-import { spawnSync, spawn } from 'node:child_process';
+import { spawnSync, spawn, execFile } from 'node:child_process';
 
 import { createSpine } from './spine.mjs';
 import { LIVENESS_EVERY_MS, LIVENESS_BACKGROUND_EVERY_MS, LIVENESS_BACKGROUND_CHANGE_MS } from './liveness.mjs';
@@ -19,8 +20,9 @@ import { EGPT_HOME } from '../egpt-home.mjs';
 import { createBeeperBridgePort } from '../bridges/beeper-port.mjs';
 import { createShellPort, shellPortFrom } from '../bridges/shell-port.mjs';
 import { startTelegramBridge, readTelegramToken, isTelegramChatId, topicGroupOf } from '../bridges/telegram.mjs';
-import { startHttpBridge, isHttpChatId, httpClientOf, renderTopicTitle, chatboxesOf, identityModeOf } from '../bridges/http.mjs';
+import { startHttpBridge, isHttpChatId, httpClientOf, renderTopicTitle, chatboxesOf, identityModeOf, json as httpJson, readBody as httpReadBody } from '../bridges/http.mjs';
 import { AYDE_USERS_FILE } from '../bridges/http-ayde.mjs';
+import { createSecretSessions, createSecretsPage, createSecretsDoor, createSecretLink, secretScreens } from '../bridges/http-secrets.mjs';
 import { shellTokenFrom } from '../shell/auth.mjs';
 import { readSecret, SHELL_TOKEN_FILE } from '../secrets.mjs';
 // THE MOUTH LINK (operator 2026-09-05): the peer spine holding the OTHER Beeper account, the
@@ -52,13 +54,13 @@ import { probe as probeBeeperEndpoint } from '../tools/beeper-whoami.mjs';
 import { Room, CONVERSATIONS_ROOT, ROOMS_ROOT, AGENTS_ROOT, HEARTBEATS_DIR, CHAT_MEMBER_KINDS } from '../room-core.mjs';
 import { loadAdapterModule } from '../adapters/registry.mjs';
 import {
-  CONV_YAML_PATH, readState as readConvState, writeState as writeConvState, slugDir, getContact, residentsOf, LOBBY_SLUG, fixedSlugFor,
+  CONV_YAML_PATH, readState as readConvState, writeState as writeConvState, slugDir, getContact, residentsOf, answersIn, resolveTarget, MSG_SKIP_SURFACES, conversationPathOf, LOBBY_SLUG, fixedSlugFor,
   aliasMouthInfo, setAliasMouthChat, mutateState, moveChatId, isForkEntry,
 } from '../conversations-state.mjs';
 import { createStopGuard, STOP_FILE, stopFilePresent, writeStopFile, anyChannel, pauseNotice, normalizeLine } from '../stop-guard.mjs';
 import { createFloodBan } from '../flood-ban.mjs';
 import { createSendGuard, loopGuardConfig, inboundOverrideOf, legacyEntryCount } from '../loop-guard.mjs';
-import { CLEAN_EXIT_CODE, UPGRADE_EXIT_CODE, UPGRADE_FULL_EXIT_CODE, respawnsOf } from '../daemon-runtime.mjs';
+import { CLEAN_EXIT_CODE, UPGRADE_EXIT_CODE, UPGRADE_FULL_EXIT_CODE, respawnsOf, runMigrationsChild } from '../daemon-runtime.mjs';
 
 import { createIdentity, surfaceOf, SHELL_SURFACE } from './identity.mjs';
 import { echoRank } from './echo-priority.mjs';
@@ -90,7 +92,7 @@ import { reactionEmoji } from '../dispatch-line.mjs';
 import { createCommands, loginProfilePathOf } from './commands.mjs';
 import { createLoginLimb } from './login.mjs';
 import { readChromeCredential } from '../tools/chrome-creds.mjs';
-import { createBeingLink } from './being-link.mjs';
+import { createBeingLink, readRemoteBeings } from './being-link.mjs';
 import { createReplyActions, confinedFile } from './reply-actions.mjs';
 import { createEmail } from './email.mjs';
 import { createBookLimb } from './book.mjs';
@@ -129,6 +131,7 @@ import { isSilenceReply, mentionStatus } from '../auto-mode.mjs';
 import { isBrainFailureResult } from '../brain-errors.mjs';
 import { createBrowserScreens } from '../tools/browser-screens.mjs';
 import { createScreenTunnel } from '../tools/screen-tunnel.mjs';
+import { logLine, languagePack, fill } from '../tools/template.mjs';
 
 // STRAY WHISPER-SERVER REAP (operator 2026-07-10): dropping `local` from a
 // transcription profile's fallback_order (e.g. → [remote, cli] so this node leans on
@@ -261,7 +264,7 @@ export function redirectShellToRoom(msg, { currentRoomOf, claim } = {}) {
 // placeholder edit there is a no-op). A new port method must be listed here or in the facade
 // test's not-chat-keyed list.
 export const LIMB_ROUTED_METHODS = [
-  'send', 'startStream', 'postStatus', 'editStatus', 'react', 'unreact', 'sendMedia',
+  'send', 'startStream', 'postStatus', 'editStatus', 'react', 'unreact', 'ownReactions', 'sendMedia',
   'editOwn', 'editMessage', 'wasSentByUs', 'sendFailure', 'chatHasParticipant', 'getChatName',
   'postVerbatim', 'startStreamVerbatim', 'chatRaw', 'listMessagesRaw', 'recentMessages', 'awaitMessage',
   'archiveChat', 'resolveChatId', 'createGroup', 'setChatInfo',
@@ -616,6 +619,12 @@ export function makePeerMouth({ peer, bridge, bridgeOf = null, owns = () => fals
       if (!peer) return Promise.resolve({ ok: false, reason: 'no-peer', detail: 'no peer spine configured' });
       if (remove) return Promise.resolve({ ok: false, reason: 'no-verb', detail: 'the mouth link has no verb that takes a reaction back' });
       return reactor({ peer, chat, msgKey, timestamp, emoji, onLog });
+    },
+    // The mouth's own reactions on its own copy (the train's end, 2026-11-25); null when unknown. A LOCAL mouth only.
+    async ownReactions(chat, { msgKey, timestamp = 0 } = {}) {
+      if (typeof chat?.bridge?.ownReactions !== 'function') return null;
+      const hit = await ownCopy(chat, { msgKey, timestamp });
+      return hit.ok ? chat.bridge.ownReactions(chat.chatId, hit.msgId) : null;
     },
     // THE /reply LIMB'S QUOTE (2026-09-16): the mouth's OWN id for the message a key names, so the
     // reply it says in its own room quotes its own copy (sender.mjs makeOutbound `say`). A LOCAL
@@ -972,25 +981,30 @@ export function createRadioNoteRelay({
 // Each entry is the inviting conversation's address { surface, chatId, chatName } plus the
 // `member` record that names this chat there (kind, title).
 export function createMemberResolver({ resolveConvRoom, readRooms = readRoomsFile, loadState = async () => null } = {}) {
-  return async (surface, chatId) => {
+  // THE REVERSE LOOKUP ALONE: touches no conversation (a chat with no entry stays without one). A team
+  // topic is looked up here first (room-relay viewOf) because resolving ITS OWN room would register it.
+  const tunnelsOf = async (surface, chatId) => {
+    const tunnelRooms = [];
+    if (surface === SHELL_SURFACE) return tunnelRooms;
+    let state;
+    for (const [ns, row] of Object.entries(await readRooms())) {
+      const member = (Array.isArray(row?.members) ? row.members : []).find((m) => m && CHAT_MEMBER_KINDS.includes(m.kind) && String(m.id) === String(chatId));
+      if (!member) continue;
+      // The row KEY is the conversation's ns — `<surface>/<slug>`, the same string Room.ns()
+      // emits — resolved to its chat id the way every ns is (a room's chatId IS its name). A key
+      // that resolves to no conversation is not an address; skip it. Named by its slug where the
+      // slug is fixed (a room, a chatbox), else by its stored title (a re-entry never renames it).
+      state ??= (await loadState()) ?? {};
+      const to = chatIdForEntity(state, ns);
+      if (!to) continue;
+      const slug = String(ns).slice(String(ns).indexOf('/') + 1);
+      tunnelRooms.push({ ...to, chatName: fixedSlugFor(to.surface, to.chatId) ? slug : (state.contacts?.[to.surface]?.[to.chatId]?.pushedName || slug), member });
+    }
+    return tunnelRooms;
+  };
+  const resolve = async (surface, chatId) => {
     try {
-      const tunnelRooms = [];
-      if (surface !== SHELL_SURFACE) {
-        let state;
-        for (const [ns, row] of Object.entries(await readRooms())) {
-          const member = (Array.isArray(row?.members) ? row.members : []).find((m) => m && CHAT_MEMBER_KINDS.includes(m.kind) && String(m.id) === String(chatId));
-          if (!member) continue;
-          // The row KEY is the conversation's ns — `<surface>/<slug>`, the same string Room.ns()
-          // emits — resolved to its chat id the way every ns is (a room's chatId IS its name). A key
-          // that resolves to no conversation is not an address; skip it. Named by its slug where the
-          // slug is fixed (a room, a chatbox), else by its stored title (a re-entry never renames it).
-          state ??= (await loadState()) ?? {};
-          const to = chatIdForEntity(state, ns);
-          if (!to) continue;
-          const slug = String(ns).slice(String(ns).indexOf('/') + 1);
-          tunnelRooms.push({ ...to, chatName: fixedSlugFor(to.surface, to.chatId) ? slug : (state.contacts?.[to.surface]?.[to.chatId]?.pushedName || slug), member });
-        }
-      }
+      const tunnelRooms = await tunnelsOf(surface, chatId);
       const own = await resolveConvRoom(surface, chatId);
       const roster = own ? await own.members() : [];
       // Non-enumerable: an existing caller that deep-equals the roster against a plain array
@@ -1000,6 +1014,8 @@ export function createMemberResolver({ resolveConvRoom, readRooms = readRoomsFil
       return roster;
     } catch { return []; }
   };
+  resolve.tunnelsOf = tunnelsOf;
+  return resolve;
 }
 
 // EVERY EMITTED LINE CARRIES THE CLOCK (operator 2026-09-11) ────────────────────────────────
@@ -1060,6 +1076,7 @@ const echoPeersOf = (cfg, nodeName) => (
 // BOOT'S CONFIG ASSERTIONS — fatal at boot, and the same check a changed config.yaml must pass
 // before it is swapped in or restarted onto (step B): an invalid file never replaces a running one.
 export function assertConfig(cfg) {
+  if (cfg.language != null) languagePack(cfg.language);   // an unknown language pack throws: the config is refused
   if (!cfg.agents || typeof cfg.agents !== 'object' || Array.isArray(cfg.agents)) {
     throw new Error(`boot: config.agents must be a map of the node's agents — no agents block is a fatal misconfiguration (${CONFIG_FILE}). See config/skeletons/config.yaml.`);
   }
@@ -1225,6 +1242,10 @@ export async function boot({
   let cfg = readConfig() ?? {};
   const configBootHash = readConfigHash();
   const getConfig = () => cfg;
+  // Every line the node posts to its log channel is config.yaml `system_messages.<kind>` (src/tools/template.mjs):
+  // unset = the built-in text, blank = null (not posted).
+  const nodeName = () => getConfig()?.node_name ?? '?';
+  const logMsg = (kind, vars = {}) => logLine(getConfig(), kind, { node: nodeName(), ...vars });
 
   // THE TRANSCRIPT CLOCK'S ZONE (operator 2026-07-26: "timestamps should be rendered as per
   // the configuration key"). ONE zone mechanism for the whole node: the same config key and
@@ -1419,7 +1440,9 @@ export async function boot({
   // The ONE shared contact-resolver: every service that needs a chat's slug goes
   // through here, so the pushedName refresh + rename self-heal (move the slug dir
   // old→new + write renames.log) run for KNOWN chats too, not just new ones.
-  const contacts = createContacts({ loadState: _loadState, writeState: _writeState, io, onLog: (m) => log.line?.(`[contacts] ${m}`) });
+  const contacts = createContacts({ loadState: _loadState, writeState: _writeState, io, onLog: (m) => log.line?.(`[contacts] ${m}`),
+    // a chatbox's unique_title (its config block): a chat_title another chat holds refuses a new chat instead of suffixing it
+    uniqueTitleOf: (surface, chatId) => surface === 'http' && chatboxesOf(getConfig())[httpClientOf(chatId)]?.unique_title === true });
 
   // The ONE conversation-room resolver (bug fix 2026-07-23): contacts.resolve (the shared,
   // self-healing slug lookup) → the conversation's Room. BOTH the phase-4 relay's resolveMembers
@@ -1947,14 +1970,14 @@ export async function boot({
   const installGone = new Map();   // connection → { since, said }
   const noteInstall = (name, url) => {
     const g = installGone.get(name);
-    const say = (text) => Promise.resolve(logToGroup(`${getConfig()?.node_name ?? '?'} · ${text}`)).catch(() => {});
+    const say = (kind, vars) => { const text = logMsg(kind, vars); if (text) Promise.resolve(logToGroup(text)).catch(() => {}); };
     if (url) {
-      if (g?.said) say(`✓ Beeper connection '${name}' answers again (${url})`);
+      if (g?.said) say('beeper_connection_back', { connection: name, url });
       installGone.delete(name);
     } else if (!g) installGone.set(name, { since: now(), said: false });
     else if (!g.said && now() - g.since >= INSTALL_GONE_MS) {
       g.said = true;
-      say(`⚠ Beeper connection '${name}' has answered on no port for ${Math.round((now() - g.since) / 60_000)} min — no install answers its token (Beeper not running, a service that can no longer log on, or a revoked token)`);
+      say('beeper_connection_gone', { connection: name, minutes: Math.round((now() - g.since) / 60_000) });
     }
   };
   const discoverBaseUrl = async (name, token) => {
@@ -2168,7 +2191,8 @@ export async function boot({
     ...floodBanForBridge,
     observeChat: async (network, chatId, meta) => {
       const r = floodBan.observeChat(connection, chatId, { ...meta, isNew: !getContact(await _loadState(), surfaceOf(network), chatId) });
-      if (r.notice) Promise.resolve().then(() => logToGroup(`${getConfig()?.node_name ?? '?'} · ${r.notice}`)).catch((e) => log.line?.(`[media-flood] burst notice not posted: ${e?.message ?? e}`));
+      const floodLine = r.notice ? logMsg('media_flood', { details: r.notice }) : null;
+      if (floodLine) Promise.resolve().then(() => logToGroup(floodLine)).catch((e) => log.line?.(`[media-flood] burst notice not posted: ${e?.message ?? e}`));
       return r;
     },
   });
@@ -2291,6 +2315,11 @@ export async function boot({
   // THE CHATBOX LIMB (limbs.http: bind, port, path, its chatboxes by chatboxesOf): a website's visitors,
   // one conversation per session, or per signed identity (conversation_by: identity) (src/bridges/http.mjs).
   // Same port adapter and send guard. Absent ⇒ null.
+  // The secrets page's sessions (/<handle> secret opens one): one store for the http limb's mount, the tunnel's door and the command.
+  // A confirmed session and every save post a line to log_to_group: the name, never the value.
+  const onSecret = (a) => { const line = logMsg(a.action === 'opened' ? 'secret_opened' : 'secret_changed', a); if (line) Promise.resolve(logToGroup(line)).catch(() => {}); };
+  const secretLinkEnds = (s, n) => secretLink.ended(s, n);   // secretLink is made below, once the limb is
+  const secretSessions = createSecretSessions({ now, onOpened: (s) => onSecret({ action: 'opened', who: s.who }), onEnd: secretLinkEnds });
   const httpPort = await (async () => {
     const block = cfg.limbs?.http;
     if (!block || typeof block !== 'object' || Array.isArray(block)) return null;
@@ -2320,22 +2349,26 @@ export async function boot({
     // it is seated reach it as a recap.
     const TOPIC_COOLDOWN_MS = 2 * 60_000;
     const seating = new Map(), failedAt = new Map();
-    const seatTeamTopic = (client, chatId, { isNew, recap, identity }) => {
+    // A chatbox conversation's folder: what its contacts entry says, through the same resolver as every limb's chat
+    // (the name the limb delivers, chat_title for a signed visitor, names it and renames it). Without a name, the stored one stays.
+    const httpSlug = (chatId, chatName) => contacts.resolve('http', chatId, { chatName, seed: strangerSeedOf({ surface: 'http', chatId }) });
+    const seatTeamTopic = (client, chatId, { isNew, recap, identity, chatName }) => {
       const c = clients[client] ?? {};
       if (c.team_group == null || !telegramPort || seating.has(chatId)) return;
       if (now() - (failedAt.get(chatId) ?? -Infinity) < TOPIC_COOLDOWN_MS) return;
       const fail = (why) => { failedAt.set(chatId, now()); hlog(`${chatId}: no team topic — ${why}`); };
       seating.set(chatId, (async () => {
-        const slug = fixedSlugFor('http', chatId);
+        const slug = await httpSlug(chatId, chatName);
+        if (!slug) return fail('no conversation folder');
         const room = Room.forChat('http', slug);
         if ((await room.members()).some((m) => m.kind === 'tg-group')) return;
         if (!isNew) hlog(`${chatId}: no team topic yet — trying again`);
-        const title = renderTopicTitle(c.topic_title, { ...identity?.claims, title: c.title || client, sid: slug.slice(client.length + 1, client.length + 7) });
+        const title = renderTopicTitle(c.topic_title, { ...identity?.claims, title: c.title || client, sid: chatId.slice(`http:${client}-`.length).slice(0, 6) });
         const made = await telegramPort.createGroup(`tg:${c.team_group}`, { title });
         if (!made?.success) return fail(made?.reason ?? 'the Telegram limb made none');
         failedAt.delete(chatId);
-        // The topic records the team and tunnels it in; its being never answers there (mute): it answers the visitor.
-        await contacts.resolve('telegram', made.chatID, { chatName: title, seed: { agents: { [c.being]: { mode: 'mute' } } } });
+        // The topic is a VIEW of this conversation, not one: no entry, folder or transcript of its own. A line typed
+        // there tunnels into it (room-relay viewOf); its being answers the visitor, and the reply reaches the topic.
         await room.setMember({ kind: 'tg-group', id: made.chatID, state: 'active', replies: true, title: c.team_name || c.title || client });
         hlog(`${chatId}: team topic "${title}" is ${made.chatID}`);
         const said = recap({ header: !isNew });   // a new session's topic just starts; a late one says what came before
@@ -2349,45 +2382,108 @@ export async function boot({
     // (e.g. every account of the person, signed by the site). They can change between page loads, so the card is
     // rewritten whenever a verified line or init brings other values — not only for a new conversation.
     const cardSeen = new Map();   // chatId → the card claims as last written or read
-    const beforeLine = async ({ client, chatId, isNew, init, recap, identity, title, subtitle }) => {
+    const beforeLine = async ({ client, chatId, chatName, isNew, init, recap, identity, title, subtitle }) => {
+      // A chat the registry cannot place (its chat_title is another chat's folder; contacts.resolve logged why) is refused:
+      // the limb fails the line (500) rather than carry it on without a folder.
+      const has = (p) => stat(p).then(() => true, () => false);
+      const entry = getContact(await _loadState(), 'http', chatId);   // before httpSlug creates it
+      const hadFolder = !!entry?.slug && (io.existsSync ?? existsSync)(slugDir('http', entry.slug));
+      if (!await httpSlug(chatId, chatName)) throw Object.assign(new Error('no conversation folder for this chat'), { refused: true });
+      // New for the desk is the CONVERSATION's folder, not the limb's memory of the visitor: no entry, or an entry
+      // whose folder is gone (a cleaned-up one starts over). A surviving folder is never overwritten (copy-if-missing).
+      const fresh = isNew || !hadFolder;
       const c = clients[client] ?? {};
       const extra = (Array.isArray(c.card_claims) ? c.card_claims.map(String) : []).filter((k) => k && k !== 'exp' && k !== 'iat');
-      if (identity && (isNew || extra.length)) {
+      if (identity) {
         const picked = {};
         for (const k of extra) { const v = identity.claims?.[k] ?? identity.data?.[k]; if (v !== undefined) picked[k] = v; }
         const sig = JSON.stringify(picked);
-        const dir = slugDir('http', fixedSlugFor('http', chatId));
+        const dir = slugDir('http', await httpSlug(chatId, chatName));
         const file = join(dir, 'desktop', 'user.json');
-        let write = isNew;
-        if (!write && cardSeen.get(chatId) !== sig) {
-          let had = null;
-          try { const old = JSON.parse(await readFile(file, 'utf8')); had = {}; for (const k of extra) if (old[k] !== undefined) had[k] = old[k]; } catch { had = null; }
-          write = had === null || JSON.stringify(had) !== sig;
-        }
-        if (write) {
+        const mdFile = join(dir, 'desktop', 'user.md');
+        if (!await has(file)) {
           await mkdir(join(dir, 'desktop'), { recursive: true });
           const { claims, data, ...fields } = identity;
           // title, subtitle: the chat's name in /ayde's lists (http.mjs chat_title, chat_subtitle)
-          await writeFile(file, `${JSON.stringify({ ...fields, ...picked, ...(title ? { title } : {}), ...(subtitle ? { subtitle } : {}), verified_at: new Date(now()).toISOString() }, null, 2)}\n`, 'utf8');
+          await writeFile(file, `${JSON.stringify({ ...fields, ...picked, ...(title ? { title } : {}), ...(subtitle ? { subtitle } : {}), verified_at: new Date(now()).toISOString() }, null, 2)}
+`, 'utf8');
+          hlog(`${chatId}: its user is on the desk (desktop/user.json)`);
+        } else if (extra.length && cardSeen.get(chatId) !== sig) {
+          // The card mirrors the token's card_claims, which can change between page loads: refresh only those keys,
+          // keeping every other field of a card the operator may have edited.
+          try {
+            const old = JSON.parse(await readFile(file, 'utf8'));
+            const next = { ...old };
+            for (const k of extra) { if (k in picked) next[k] = picked[k]; else delete next[k]; }
+            if (JSON.stringify(next) !== JSON.stringify(old)) {
+              await writeFile(file, `${JSON.stringify(next, null, 2)}
+`, 'utf8');
+              hlog(`${chatId}: its user is on the desk (desktop/user.json), card claims updated`);
+            }
+          } catch (e) { hlog(`${chatId}: desktop/user.json left as is (${e?.message ?? e})`); }
+        }
+        if (!await has(mdFile)) {
           const parts = [`${identity.short_name} (${identity.username})`.trim(), identity.user_type && `type ${identity.user_type}`, `school ${identity.abrin}`, identity.user_id && `id ${identity.user_id}`];
-          const more = Object.entries(picked).map(([k, v]) => `${k}: ${JSON.stringify(v)}\n`).join('');
-          await writeFile(join(dir, 'desktop', 'user.md'), `Verified by the site: ${parts.filter(Boolean).join(', ')}.\n${more}`, 'utf8');
-          hlog(`${chatId}: its user is on the desk (desktop/user.json)${isNew ? '' : ', card claims updated'}`);
+          const more = Object.entries(picked).map(([k, v]) => `${k}: ${JSON.stringify(v)}
+`).join('');
+          await mkdir(join(dir, 'desktop'), { recursive: true });
+          await writeFile(mdFile, `Verified by the site: ${parts.filter(Boolean).join(', ')}.
+${more}`, 'utf8');
         }
         cardSeen.set(chatId, sig);
       }
-      if (isNew && c.seed) {
+      if (fresh && c.seed) {
         const from = isAbsolute(String(c.seed)) ? String(c.seed) : join(EGPT_HOME, String(c.seed));
-        const n = copyTreeIfMissing(from, slugDir('http', fixedSlugFor('http', chatId)));
+        const n = copyTreeIfMissing(from, slugDir('http', await httpSlug(chatId, chatName)));
         hlog(`${chatId}: its desk is seeded from ${from} (${n} files)`);
       }
-      if (!init) seatTeamTopic(client, chatId, { isNew, recap, identity });
+      if (!init) seatTeamTopic(client, chatId, { isNew: fresh, recap, identity, chatName });
+      // before_line (per chatbox): a command run before each visitor line (a typed one, the opening phrase), awaited. Exit 0:
+      // the line goes on. Anything else (nonzero, a spawn error, the timeout: killed): the being is not invoked; the limb
+      // records the line only and calls say(), the chatbox's being saying fail_text in this conversation (heartbeatSay).
+      const hook = c.before_line;
+      const argv = typeof hook?.command === 'string' ? [hook.command] : hook?.command;
+      if (!init && Array.isArray(argv) && argv.length) {
+        const folder = slugDir('http', await httpSlug(chatId, chatName));
+        const vars = { folder, chat_id: chatId, client };
+        const timeout = Number(hook.timeout_ms) > 0 ? Number(hook.timeout_ms) : 8000;
+        const [cmd, ...args] = argv.map((a) => fill(String(a), vars));
+        const why = await new Promise((done) => {
+          const child = execFile(cmd, args, { timeout, killSignal: 'SIGKILL' }, (err, _out, stderr) => {
+            if (!err) return done(null);
+            const how = err.killed ? 'timeout' : typeof err.code === 'number' ? `exit ${err.code}` : String(err.code);
+            done(`${how}${stderr ? `: ${String(stderr).slice(0, 200)}` : ''}`);
+          });
+          child.stdin?.on('error', () => {});
+          child.stdin?.end(JSON.stringify({ folder, chat_id: chatId, client, claims: identity?.claims ?? null }));
+        });
+        if (why) {
+          const being = c.being;
+          const text = hook.fail_text;
+          throw Object.assign(new Error(`before_line: ${why}`), {
+            blocked: true,
+            // say(line): the visitor's line, then fail_text, as a line takes: to the team topic once seated (roomRelay fanOut,
+            // fanOutReply), and recorded + posted by heartbeatSay as the being (the transcript, the widget).
+            say: async (line) => {
+              await seating.get(chatId)?.catch(() => {});
+              const ev = { ...(await services.identity.spineEvent('http', chatId)), body: line, senderName: 'visitor' };
+              await roomRelay.fanOut(ev);
+              if (!being || !text) return;
+              await heartbeatSay({
+                being, ns: chatId, ev, text, recordAs: being, what: 'before_line',
+                tag: { bodyEmoji: bodyEmojiOf(being), label: labelOf(being), agentSigOpen: agentSignatureOpenOf(being), agentSigClose: agentSignatureCloseOf(being), persona: being },
+              });
+              await roomRelay.fanOutReply(ev, being, text);
+            },
+          });
+        }
+      }
     };
     // A visitor's "end conversation": a fresh thread in the same conversation (/agents rethread's
     // own path), and the `ended` line to its chat members seated for replies (the team topic).
     const onEnd = async ({ chatId, ended }) => {
-      const slug = fixedSlugFor('http', chatId);
-      const beings = await commands.endConversation({ surface: 'http', chatId, chatName: slug });
+      const slug = await httpSlug(chatId);   // no name: the conversation's own stays
+      const beings = await commands.endConversation({ surface: 'http', chatId, chatName: getContact(await _loadState(), 'http', chatId)?.entry?.pushedName });
       hlog(`${chatId}: ended by the visitor — ${beings.length ? `${beings.join(', ')} rethreaded` : 'no being had a thread'}`);
       for (const m of await Room.forChat('http', slug).members()) {
         if (m.replies === true && CHAT_MEMBER_KINDS.includes(m.kind)) await sayOnce({ chatId: m.id, text: ended, what: 'chatbox end' });
@@ -2401,12 +2497,22 @@ export async function boot({
       ayde: block.ayde, aydeRoot: EGPT_HOME, timeZone: transcriptTimeZone,
       aydeUsers: () => readSecret(EGPT_HOME, AYDE_USERS_FILE).token,
       aydeRegistry: _loadState,
+      secretSessions,
+      onSecret,
       beforeLine,
       onEnd,
       onLog: hlog,
     }, { start: startHttpBridge });
     return sendGuard.wrap({ ...port, owns: isHttpChatId });
   })();
+  // /<handle> secret: with limbs.http.public_url the http limb serves the page; else a cloudflared quick tunnel (the browser
+  // screens' tools/screen-tunnel.mjs, its own state dir) to THE DOOR, a loopback listener that serves nothing but /secret/…
+  const secretLog = (m) => log.line?.(`[secrets] ${m}`);
+  const secretDoor = createSecretsDoor({ page: createSecretsPage({ home: EGPT_HOME, sessions: secretSessions, base: '/', json: httpJson, readBody: httpReadBody, audit: onSecret, now, log: secretLog }), json: httpJson });
+  const secretLink = createSecretLink({
+    sessions: secretSessions, door: secretDoor, httpLimb: () => !!httpPort,
+    tunnel: createScreenTunnel({ egptHome: EGPT_HOME, stateDir: 'secret-link', screens: secretScreens({ door: secretDoor, sessions: secretSessions }), graceMs: 10_000, idleMs: 60_000, log: secretLog }),
+  });
   const limbPorts = [telegramPort, httpPort].filter(Boolean);
   // Bridge instances, keyed by ENDPOINT — the (base_url, token) pair, not the token alone
   // (operator 2026-09-02). The token was a sufficient key only while every connection reached
@@ -2894,6 +3000,7 @@ export async function boot({
     requestLogin: (site, o) => requestLogin(site, o),
     resolveConfig: configResolver.configFor,   // privileged_browser, per conversation
     nativeWebSocket: cfg.shell?.being_native_websocket !== false,
+    remotes: () => readRemoteBeings(getConfig()),   // remote_beings: beings on other nodes, over ssh
     onLog: (m) => log.line?.(`[being] ${m}`),
   });
 
@@ -3005,6 +3112,7 @@ export async function boot({
   // set (operator 2026-11-03: "can you fix so that it shows in the log channel?"), once when they are the
   // same chat. Either may be absent. The log copy rides noticeToChannel, the audit's own resolve + post.
   const sayLifecycle = async (chatId, text) => {
+    if (!text) return;   // blanked in system_messages: the line is not posted, to either place
     const group = declaredChannel('log_to_group') ? await resolveConfiguredChat(declaredChannel('log_to_group')) : null;
     await Promise.all([
       chatId ? sayOnce({ chatId, text, what: 'announce' }) : null,
@@ -3023,7 +3131,7 @@ export async function boot({
     // Beeper account that id does not exist there (operator 2026-09-11).
     // The failure is SAID rather than swallowed: a restart line that never landed leaves the
     // operator watching a silent chat, and this is the last thing the process does.
-    try { await Promise.race([sayLifecycle(selfDm, `↻ ${KIND_OF[code] ?? 'restart'}… (pid ${process.pid})`), new Promise((r) => setTimeout(r, 3000))]); }
+    try { await Promise.race([sayLifecycle(selfDm, logMsg('going_down', { kind: KIND_OF[code] ?? 'restart', pid: process.pid })), new Promise((r) => setTimeout(r, 3000))]); }
     catch (e) { log.line?.(`[announce] could not post the going-down line (${e?.message ?? e}) — leaving anyway`); }
     try { await unlink(drainingFile); } catch { /* no drain was published — the usual case */ }
     exit(code);
@@ -3185,7 +3293,7 @@ export async function boot({
     // noticeToChannel (forward ref, like logToGroup: fires at reply time).
     sender: createSender({ bridge: shellAwareBridge, bridgeOf: shellAwareBridgeOf, bodyEmojiOf, labelOf, agentSignatureOpenOf, agentSignatureCloseOf, peerMouth,
       publicOf: isPublicAgent,
-      noticeAdmin: ({ being, chatId, text }) => noticeToChannel({ configKey: logChannelKey(), text: `${being} in ${chatId}: ${text}`, what: 'public-error', tag: 'public' }),
+      noticeAdmin: ({ being, chatId, text }) => { const line = logMsg('public_error', { being, chat: chatId, text }); return line ? noticeToChannel({ configKey: logChannelKey(), text: line, what: 'public-error', tag: 'public' }) : false; },
       onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }),
       onLog: mouthLog, now }),
     // The real cadence registry the spine's tick() drives. The heartbeat LOADER
@@ -3355,7 +3463,9 @@ export async function boot({
     const on = rawBridgeOf(being, id);
     const title = on?.getChatName?.(id);
     const reason = why ?? on?.sendFailure?.(id) ?? 'the bridge gave no reason';
-    try { return await logToGroup(`${getConfig()?.node_name ?? '?'} · ⚠ ${what}${being ? ` (${being})` : ''} not delivered to ${title && title !== id ? `"${title}" ` : ''}${id} — ${reason}`); }
+    const line = logMsg('undelivered', { what, being: being ? ` (${being})` : '', title: title && title !== id ? `"${title}" ` : '', chat: id, reason });
+    if (!line) return false;
+    try { return await logToGroup(line); }
     catch { return false; }
   };
   const brain = createBrainPool({ pool, getConfig, contacts, loadState: _loadState, writeState: _writeState, brains, labelOf, afterTurn: afterEveryTurn, onAlert: alertOperator, noticeTo: noticeToAdmin, resolveConfig: configResolver.configFor, resolveScope: createIdentityScope({ resolveMembers: memberResolver, getConfig, onLog: (m) => log.line?.(`[scope] ${m}`) }), io, beingLink, onLog: (m) => log.line?.(`[brain] ${m}`) });
@@ -3492,7 +3602,6 @@ export async function boot({
     readLog: async () => (await logGroupIo())?.readRecent() ?? [],
     editLog: async (id, text) => (await logGroupIo())?.edit(id, text) ?? false,
     hint: () => commands.hintOf('update beeper'),   // this node's own handle: /e update beeper, /don update beeper
-    ownNames: () => ownNodeNamesOf(getConfig()),
     onLog: (m) => log.line?.(`[beeper-update] ${m}`),
   }) : null;
   // The 6-hourly look at this checkout's upstream (src/tools/egpt-update.mjs): the notice, and under
@@ -3515,9 +3624,12 @@ export async function boot({
     getConfig,
     seedOf: strangerSeedOf,                           // a new chat's public_commands, before its entry exists
     beeperUpdate,                                     // /update beeper
+    migrate: (args) => runMigrationsChild({ egptHome: EGPT_HOME, args, log: (m) => log.line?.(`[migrate] ${m}`) }),   // /migrate: the runner, through the daemon's own child helper
+    secretLink,                                       // /<handle> secret [name | confirm <code>]: the secrets page's link (public_url or a tunnel) and its chat confirmation
     floodBan,                                         // /unban + /bans — the SAME in-memory instance the bridges observe into
     background,                                       // the operator's bare /agents lists it
     send: commandTranscript.send,
+    msgAsk: (r) => msgRequest(r),                     // /<handle> msg in a BEING's line: the operator's yes first (msg_approval), below
     exit: announceAndExit,
     writeRewindTarget: (ref) => writeFile(join(EGPT_HOME, 'rewind-target.txt'), ref, 'utf8'),
     loadState: _loadState, writeState: _writeState,   // /agents … auto/reset/access_level persist into conversations.yaml
@@ -3596,7 +3708,15 @@ export async function boot({
       // 'secondary' is said through the one placement (sayOnce): the mouth in its OWN room for the chat
       // (the stored mouth_chat, else routeLocally), else the connection holding it; not said → the
       // primary. Never found by title. `canary`: a side group's opener names the group (persona-wrap).
-      postReply:     async (chatId, text, replyToMessageID, { via = null, unsigned = false, canary = null } = {}) => {
+      // `being` (/msg): said by that being's account, recorded in the chat's transcript as its line — through
+      // heartbeatSay, the placement a being's own post takes (the connection holding the chat, or the mouth) — but the
+      // text exactly as written: the tag carries no stamp and no layers, only skipSignature (/send's, above), so a bot
+      // that answers lines starting with its own name reads it first. Still the same .send, so echo-dedup knows it.
+      postReply:     async (chatId, text, replyToMessageID, { via = null, unsigned = false, canary = null, being = null, surface = null } = {}) => {
+        if (being) {
+          try { await heartbeatSay({ being, ns: chatId, ev: await services.identity.spineEvent(surface, chatId), text, tag: { skipSignature: true }, recordAs: being, what: 'msg' }); return true; }
+          catch (e) { log.line?.(`[command] /msg: not delivered to ${chatId} — ${e?.message ?? e}`); return false; }
+        }
         const opts = { replyTo: replyToMessageID, skipSignature: unsigned, canary };
         if (via === 'secondary' && await sayOnce({ chatId, text, opts, what: '/send' })) return true;
         return postBridgeFor(via === 'secondary' ? 'primary' : via).send(chatId, text, opts);
@@ -3699,7 +3819,7 @@ export async function boot({
     if (r == null) return { outcome: 'not-supported', detail: `this chat's bridge cannot change a group's ${a.what} (Telegram groups only)` };
     return r.ok ? { outcome: 'set' } : { outcome: 'failed', detail: r.reason };
   };
-  const actions = createReplyActions({ bridge, bridgeOf: rawBridgeOf, peerMouth, bodyEmojiOf, labelOf, resolveConvDir, askAdvice: (a) => advice.ask(a), limbs: { book: bookLimb.book, email: mail.email, group: groupLimb }, actionsOf: (being) => getConfig()?.agents?.[being]?.actions, wake: async (r) => { if (spineLate) await placeChat(r.chatId, `[wake] ${r.being}`); return spineLate?.wakeOnBackground(r); }, onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }), ffmpegCommand: tx.cliCfg.ffmpeg_command, onLog: (m) => log.line?.(`[actions] ${m}`) });
+  const actions = createReplyActions({ bridge, bridgeOf: rawBridgeOf, peerMouth, bodyEmojiOf, labelOf, resolveConvDir, askAdvice: (a) => advice.ask(a), limbs: { book: bookLimb.book, email: mail.email, group: groupLimb, msg: (a, ev, being) => msgLimb(a, ev, being) }, actionsOf: (being) => getConfig()?.agents?.[being]?.actions, handlesOf: (being) => { const agent = getConfig()?.agents?.[being]; return agent && typeof agent === 'object' ? [...wakeTokens(being, agent), String(being).toLowerCase()] : null; }, wake: async (r) => { if (spineLate) await placeChat(r.chatId, `[wake] ${r.being}`); return spineLate?.wakeOnBackground(r); }, onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }), ffmpegCommand: tx.cliCfg.ffmpeg_command, onLog: (m) => log.line?.(`[actions] ${m}`) });
 
   // Heartbeats are DECLARATIVE now (operator 2026-07-01): the loader collects
   // them from the node config.heartbeats block + every conversation/room entity's
@@ -3753,15 +3873,16 @@ export async function boot({
   // uses. Fail-closed like the compaction notice: admin unset/unresolvable → the reply is not posted,
   // never falling back to the own chat (silentBeatAdminChat logs the warning). There is no placeholder
   // to redirect (this path posts the final reply, not a live stream), so swapping the chat is enough.
-  const dispatchHeartbeatTurn = async ({ being, ns, prompt, beingWritten, silent }) => {
+  const dispatchHeartbeatTurn = async ({ being, ns, prompt, beingWritten, silent, to }) => {
     const target = chatIdForEntity(await _loadState(), ns);
     if (!target) throw new Error(`no conversation for ${ns} — not registered in conversations.yaml`);
     const ev = await services.identity.spineEvent(target.surface, target.chatId);
+    const dest = silent ? null : await heartbeatDest({ ns, being, to });   // a `to:` that cannot be said into fails BEFORE the turn is spent
     // beingWritten: the beat came from <entity>/heartbeats/ — brainpool.turn refuses it for an 'all' being or one that would run unboxed
     const tag = { bodyEmoji: bodyEmojiOf(being), label: labelOf(being), agentSigOpen: agentSignatureOpenOf(being), agentSigClose: agentSignatureCloseOf(being), persona: being };
     // The reply's one delivery, for the final and for text written before a tool use (operator 2026-11-11).
     const say = async (text) => {
-      if (!silent) return heartbeatSay({ being, ns, ev, text, tag, recordAs: being, what: 'turn' });
+      if (!silent) return heartbeatOut({ being, ns, dest, text, tag, recordAs: being, what: 'turn' });
       const chatId = await silentBeatAdminChat(ns);
       if (!chatId) return;   // fail-closed: not posted, never the own chat
       if (!(await sayOnce({ being, chatId, text, opts: tag, tag, what: 'turn' }))) throw new Error('not delivered to eGPT Admin');
@@ -3795,15 +3916,51 @@ export async function boot({
   // chat — the SAME sayOnce send, destination swapped, no transcript record in the entity (the message
   // never went there; the compaction notice logs none either). Fail-closed: admin unset/unresolvable →
   // nothing posted, never the own chat (silentBeatAdminChat logs the warning).
-  const dispatchHeartbeatPost = async ({ ns, text, silent }) => {
+  const dispatchHeartbeatPost = async ({ ns, text, silent, to }) => {
     if (silent) {
       const chatId = await silentBeatAdminChat(ns);
       if (!chatId) return false;   // fail-closed: nothing posted, never the own chat
       return sayOnce({ being: null, chatId, text, opts: {}, tag: {}, what: 'post' });
     }
-    const target = chatIdForEntity(await _loadState(), ns);
-    if (!target) throw new Error(`no conversation for ${ns} — not registered in conversations.yaml`);
-    await heartbeatSay({ being: null, ns, ev: await services.identity.spineEvent(target.surface, target.chatId), text, tag: {}, recordAs: 'system', what: 'post' });
+    await heartbeatOut({ being: null, ns, dest: await heartbeatDest({ ns, being: null, to }), text, tag: {}, recordAs: 'system', what: 'post' });
+  };
+
+  // WHERE A BEAT SAYS ITS OUTPUT. Its own chat — or, with `to:`, the chat the SAME resolver /msg uses
+  // (resolveTarget, never a chatbox or a being's own conversation) finds NOW: ambiguous / unknown / refused → throws, the
+  // outcome line says FAILED, nothing is posted. The gate: a beat run AS a being only where that being answers (answersIn,
+  // /msg's own check); a structural beat only into its own conversation's folder (same conversation_path: its topics and forks).
+  // `ownEv` stays the beat's own chat: whose folder a /media file must sit in.
+  const heartbeatDest = async ({ ns, being, to }) => {
+    const state = await _loadState();
+    const own = chatIdForEntity(state, ns);
+    if (!own) throw new Error(`no conversation for ${ns} — not registered in conversations.yaml`);
+    const ownEv = await services.identity.spineEvent(own.surface, own.chatId);
+    if (!to) return { ev: ownEv, ownEv, name: ns };
+    const hit = resolveTarget(state, to, own.surface, { skip: MSG_SKIP_SURFACES });
+    if (hit.error) throw new Error(`to: ${hit.error}`);
+    const entry = getContact(state, hit.surface, hit.jid)?.entry;
+    const allowed = being
+      ? answersIn(entry, being)
+      : !!entry?.slug && conversationPathOf(hit.surface, entry.slug) === conversationPathOf(own.surface, String(ns).slice(own.surface.length + 1));
+    if (!allowed) throw new Error(`to: ${being ? `${being} does not answer in ${hit.name}` : `${hit.name} is not in this conversation's own folder`}`);
+    return { ev: await services.identity.spineEvent(hit.surface, hit.jid), ownEv, name: hit.name };
+  };
+
+  // A BEAT'S OUTPUT, said as text — and its own-line /media through THE action executor (actions: parse, then execute →
+  // runMedia, confinedFile), to the beat's destination, the file confined to the BEAT's own folder (confineEv). Text goes out as
+  // before. Any other limb (/reply /react /edit /ask …) has no message to act on: its line is stripped from the post, logged,
+  // never run. A /media that did not land makes the beat FAILED (its prose, if any, was already said).
+  const heartbeatOut = async ({ being, ns, dest, text, tag, recordAs, what }) => {
+    const { prose, run, stripped } = actions.parse(text, dest.ev);
+    const acted = run.length > 0 || stripped.length > 0;
+    const say = acted ? prose : text;
+    if (say) await heartbeatSay({ being, ns: dest.name, ev: dest.ev, text: say, tag, recordAs, what });
+    for (const a of run) if (a.type !== 'media') log.line?.(`[heartbeat] ${ns}: /${a.type} dropped — a beat has no message to act on`);
+    const media = run.filter((a) => a.type === 'media');
+    const refused = stripped.filter((x) => /^\/media\b/i.test(x.raw)).map((x) => `${x.raw.slice(0, 80)} (${x.reason})`);
+    const { ran } = media.length ? await actions.execute(media, stripped, dest.ev, { being, confineEv: dest.ownEv }) : { ran: [] };
+    const lost = [...refused, ...media.filter((a) => !ran.includes(a)).map((a) => a.path)];
+    if (lost.length) throw new Error(`/media not sent: ${lost.join(', ')}`);
   };
 
   // WHAT BOTH SAY THROUGH: ONE send via THE outbound resolver's `say` (sayOnce, above — every line
@@ -3940,7 +4097,8 @@ export async function boot({
       guard.stopChannel(anyChannel(key));
       const home = peerMouth?.homeChatOf?.(chat) ?? chat;
       Promise.resolve(sayOnce({ chatId: home, text: pauseNotice(`send-rate guard, ${why}`), opts: { bypassLoopGuard: true }, what: 'guard' })).catch((e) => log.line?.(`[guard] could not announce the pause in ${home}: ${e?.message ?? e}`));
-      Promise.resolve(logToGroup(`${getConfig()?.node_name ?? '?'} · send-rate guard paused ${name ?? home} — ${why}`)).catch(() => {});
+      const guardLine = logMsg('send_rate_guard', { chat: name ?? home, why });
+      if (guardLine) Promise.resolve(logToGroup(guardLine)).catch(() => {});
     },
   });
 
@@ -4012,7 +4170,7 @@ export async function boot({
   // THE LAG PROBE (src/spine/lag-probe.mjs): the loop's delay + the queues, to log_to_group while it lags.
   const lagProbe = lagProbeIn ?? createLagProbe({
     config: () => getConfig()?.lag_probe, now,
-    report: (text) => logToGroup(`${getConfig()?.node_name ?? '?'} · ${text}`),
+    report: (text) => { const line = logMsg('lag_probe', { details: text }); return line ? logToGroup(line) : false; },
     note: (m) => log.line?.(`[lag] ${m}`),
     backlog: () => ({ fast: spine.stats(), turns: turns.busy() }),
   });
@@ -4027,7 +4185,7 @@ export async function boot({
   let asking = null;                  // the tick's pass over them, while it runs (declared here: the spine's first tick is below)
   // Pins whose conversations.yaml sandbox_pin is gone are released on the tick (src/spine/sandbox-pins.mjs). Real node only.
   const sandboxPins = ingest ? createSandboxPinReleaser({ loadState: _loadState, evictWarm: (being, ev) => brain.evict(being, ev), onLog: (m) => log.line?.(`[sandbox-pins] ${m}`) }) : null;
-  const spine = createSpine({ bridge, bridgeOf: rawBridgeOf, peerMouth, brain, turns, ...services, commands, mesh, actions, backgroundWork: () => (cliHost ? [] : liveBackground()), allBackground: liveBackground, backgroundOutcome, background, beeperUpdate, egptUpdate, sandboxPins, warmPool: pool, advice, ingestAsk: { isAnswer: async (ev) => (await ingestAnswerOf(ev)) != null, answer: answerIngest, ask: askMention, tick: asksTick }, guard, guardOverride, fromThisNode, say: sayOnce, logToGroup: (text) => logToGroup(`${getConfig()?.node_name ?? '?'} · ${text}`), stopSwitch, isSelfChat, isTransit: (ev) => isRelayChannelChat(getConfig(), ev), remindClosed: closedChats.remind, roomRelay, readTranscript, readAccum, refreshConfig: heartbeatLoader.reload, applyConfig, configBootHash, readConfigHash, requestRestart: () => announceAndExit(43), radioRelay: radioRelay.relay, synthesize: vx.synthesize, voice: vx.voice, labelOf, timeZone: transcriptTimeZone, clock: { now }, log, turnTimeoutMs, livenessEveryMs, livenessBackgroundEveryMs, livenessBackgroundChangeMs, tickMs: effectiveTickMs, setInterval: setIntervalFn, clearInterval: clearIntervalFn, probe: lagProbe, intakeCap: () => intakeCap(lagProbe.load?.()), stopPhrase: () => getConfig()?.stop_phrase });
+  const spine = createSpine({ bridge, bridgeOf: rawBridgeOf, peerMouth, brain, turns, ...services, commands, mesh, actions, backgroundWork: () => (cliHost ? [] : liveBackground()), allBackground: liveBackground, backgroundOutcome, background, beeperUpdate, egptUpdate, sandboxPins, warmPool: pool, advice, ingestAsk: { isAnswer: async (ev) => (await ingestAnswerOf(ev)) != null, answer: answerIngest, ask: askMention, tick: asksTick }, guard, guardOverride, fromThisNode, say: sayOnce, logToGroup: (text) => logToGroup(text), logLine: logMsg, stopSwitch, isSelfChat, isTransit: (ev) => isRelayChannelChat(getConfig(), ev), remindClosed: closedChats.remind, roomRelay, readTranscript, readAccum, refreshConfig: heartbeatLoader.reload, applyConfig, configBootHash, readConfigHash, requestRestart: () => announceAndExit(43), radioRelay: radioRelay.relay, synthesize: vx.synthesize, voice: vx.voice, labelOf, timeZone: transcriptTimeZone, clock: { now }, log, turnTimeoutMs, livenessEveryMs, livenessBackgroundEveryMs, livenessBackgroundChangeMs, tickMs: effectiveTickMs, setInterval: setIntervalFn, clearInterval: clearIntervalFn, probe: lagProbe, intakeCap: () => intakeCap(lagProbe.load?.()), stopPhrase: () => getConfig()?.stop_phrase });
   // Bind the advice service's answer-routing dispatch now that the spine exists: an
   // operator answer in the advice channel re-enters the pipe as a turn in the origin chat.
   advice.useDispatch(spine.handleInbound);
@@ -4079,7 +4237,7 @@ export async function boot({
         const a = await cliHost.adopt(h.hid);
         const link = m.link && beingLink.forBeing({ being, surface, slug, boxed: m.opened.sandboxed === true });
         brain.adoptKey(h.key, m.conv);
-        pool.adopt(h.key, { brainOptions: { ...m.opened, sessionId: a.sessionId ?? m.sessionId ?? null, adopt: a, ...(link ? { beingLink: { mint: () => link.mint(m.link) } } : {}) }, klass: m.klass, idleTtlMs: m.idleTtlMs, opened: m.opened });
+        pool.adopt(h.key, { brainOptions: { ...m.opened, sessionId: a.sessionId ?? m.sessionId ?? null, adopt: a, ...(link ? { beingLink: { mint: () => link.mint(m.link) } } : {}) }, klass: m.klass, idleTtlMs: m.idleTtlMs, opened: m.opened, launch: m.launch ?? undefined });
         log.line?.(`[cli-host] adopted ${h.key} pid ${a.pid}${a.background?.length ? ` (${a.background.length} background task(s))` : ''}${a.orphan ? ' — a turn still running' : ''}`);
       } catch (e) { log.line?.(`[cli-host] could not adopt ${h.key}, ending it: ${e?.message ?? e}`); cliHost.kill(h.hid); }
     }
@@ -4125,13 +4283,13 @@ export async function boot({
       // dirty-tree rescue, which rescue/<ts> branch the operator's uncommitted work is on.
       // Absent on every other sidecar, which therefore renders byte-for-byte as before.
       // `outcome` (daemon-runtime.mjs addOutcome, 2026-11-03): what /upgrade or /rewind did.
-      try { await sayLifecycle(sc.chatId, `✅ egpt back up! (${head}) ${pids}${sc.outcome ? ` — ${sc.kind}: ${sc.outcome}` : ''}${sc.note ? `\n\n⚠️ ${sc.note}` : ''}${subject ? `\n\n${subject}` : ''}`); }
+      try { await sayLifecycle(sc.chatId, logMsg('back_up', { head, pids, kind: sc.kind ?? '', outcome: sc.outcome ?? '', note: sc.note ?? '', subject, details: `${sc.outcome ? ` — ${sc.kind}: ${sc.outcome}` : ''}${sc.note ? `\n\n⚠️ ${sc.note}` : ''}${subject ? `\n\n${subject}` : ''}` })); }
       catch (e) { log.line?.(`[announce] ${e?.message ?? e}`); }
       return sc.chatId;
     }
     const nowSha = shortSha();
     const subject = gitOut(['log', '-1', '--format=%s']);
-    try { await sayLifecycle(announceChatId(), `✅ egpt started (${nowSha}) pid ${process.pid}${subject ? `\n\n${subject}` : ''}`); }
+    try { await sayLifecycle(announceChatId(), logMsg('started', { sha: nowSha, pid: process.pid, subject, details: subject ? `\n\n${subject}` : '' })); }
     catch (e) { log.line?.(`[announce] ${e?.message ?? e}`); }
     return announceChatId();
   })()
@@ -4237,6 +4395,82 @@ export async function boot({
       log.line?.(`[ingest] @${being} ${ev.chatId}: asked (#${id}) — ${sender}'s line waits for a yes / no from whoever may wake it (the Operator or its allowed_users lists)${expiresAt != null ? `, ${minutesLeft(expiresAt - now())} min` : ''}`);
     }
   }
+  // ── /msg AS A REPLY ACTION, AND ITS ASK (operator 2026-11-27) ──────────────────────────────────────────────────
+  // A being's "/<handle> msg <chat> <text>" is model-generated, like an order to a being: the spine parses it out of the
+  // reply (reply-actions parseOne 'msg'), and executing it only ASKS. The question goes up in the chat the being wrote it
+  // in, in the same store as the ingest box's, with the same countdown; an owner's yes (a reply or a reaction) sends it
+  // through the heartbeat's own path (heartbeatDest + heartbeatOut: the text as written, its own-line /media files from
+  // the being's OWN folder), a no drops it, the deadline expires it. config msg_approval: false sends at once. The same
+  // ask serves a being's node-signed "/<handle> msg" line (commands msgTo); the operator's own typed line is not asked.
+  // An approval covers exactly what the owner saw: the question shows the whole text, so a text longer than MSG_ASK_SHOWN
+  // (the senders expose no per-surface limit to size it by) is refused, never cut. At most MSG_ASK_PENDING open per being per chat.
+  const MSG_ASK_SHOWN = 600;
+  const MSG_ASK_PENDING = 3;
+  // The glyph leads so the being's name never opens the line as an address.
+  const msgQuestion = (being, name, text) => `✋ ${labelOf(being)} → ${name}:\n${text}\n\nsend it? reply yes / no`;
+  const msgExpired = (being, name, text) => `⌛ ${labelOf(being)} → ${name}:\n${text}\n\nexpired, not sent`;
+  // A system line in the chat the being wrote it in; `ev` given = recorded in its transcript too.
+  async function msgSay(chatId, text, ev = null) {
+    try {
+      if (ev) await services.transcript.log(ev, { text, being: 'system' });
+      await sayOnce({ chatId, text, opts: { systemLine: true }, what: 'msg' });
+    } catch (e) { log.line?.(`[msg] ${chatId}: ${e?.message ?? e}`); }
+  }
+  // The target, the way /msg and a heartbeat's to: find it: resolveTarget (never a chatbox or a being's own conversation),
+  // a chat the being answers in, not this one. { hit } or { error }. The source is the chat itself (its ev, not a slug):
+  // a topic or a fork has no slug of its own, and its folder — where a /media file must sit — is what its ev resolves to.
+  async function msgPlan({ ev, being, term }) {
+    if (getConfig()?.msg === false) return { error: 'off on this node (msg: false)' };
+    const surface = ev.surface ?? surfaceOf(ev.network);
+    if (surface === 'http') return { error: 'not from a chatbox' };
+    const state = await _loadState();
+    const hit = resolveTarget(state, term, surface, { skip: MSG_SKIP_SURFACES });
+    if (hit.error) return { error: hit.error };
+    if (hit.jid === ev.chatId) return { error: 'that is this chat' };
+    if (!being || !answersIn(getContact(state, hit.surface, hit.jid)?.entry, being)) return { error: `${being ?? 'it'} does not answer in ${hit.name}` };
+    if (!getContact(state, surface, ev.chatId)) return { error: 'this chat has no conversation on this node to send from' };
+    return { hit, from: { surface, chatId: ev.chatId } };
+  }
+  // The delivery, once approved: to the chat the plan found (by id, never the name again), the being still answering
+  // there; the text through a beat's own output path (heartbeatOut), its /media files confined to the SOURCE chat's
+  // folder. The destination's name, or throws (the reason is what the chat is told).
+  async function msgDeliver({ being, from, to, text }) {
+    const state = await _loadState();
+    if (!answersIn(getContact(state, to.surface, to.jid)?.entry, being)) throw new Error(`${being} does not answer in ${to.name} any more`);
+    const dest = { ev: await services.identity.spineEvent(to.surface, to.jid), ownEv: await services.identity.spineEvent(from.surface, from.chatId), name: to.name };
+    await heartbeatOut({ being, ns: from.chatId, dest, text, tag: { skipSignature: true }, recordAs: being, what: 'msg' });
+    return dest.name;
+  }
+  async function msgSend(chatId, msg) {
+    try { const name = await msgDeliver(msg); await msgSay(chatId, `✅ sent to ${name}`); log.line?.(`[msg] ${msg.being} → ${name}: sent`); }
+    catch (e) { await msgSay(chatId, `⚠️ /msg not delivered to ${msg.name}: ${e?.message ?? e}`); log.line?.(`[msg] ${msg.being} → ${msg.name}: not delivered — ${e?.message ?? e}`); }
+  }
+  // { error } = refused (the caller says it); otherwise asked, or (msg_approval: false) already sent.
+  async function msgRequest({ ev, being, term, text, replyTo = null }) {
+    const plan = await msgPlan({ ev, being, term });
+    if (plan.error) return plan;
+    const msg = { being, from: plan.from, to: { surface: plan.hit.surface, jid: plan.hit.jid, name: plan.hit.name }, name: plan.hit.name, text };
+    if (getConfig()?.msg_approval === false) { await msgSend(ev.chatId, msg); return { sent: true, name: msg.name }; }
+    if (text.length > MSG_ASK_SHOWN) return { error: `too long to ask approval for (${text.length} characters, at most ${MSG_ASK_SHOWN}): an owner must see all of it to approve it. Shorten it and send it again` };
+    if (ingestAsks.list().filter((a) => a.msg?.being === being && a.chatId === ev.chatId).length >= MSG_ASK_PENDING) return { error: `${MSG_ASK_PENDING} /msg questions from ${being} are already waiting for an answer in this chat; wait for them` };
+    const question = msgQuestion(being, msg.name, text);
+    const expiresAt = ingestAsks.deadline();
+    const shown = askShown(question, expiresAt, ev.chatId);
+    const id = await ingestPost(ev.chatId, (on, room, own) => on.send?.(room, shown.text, { systemLine: true, ...(own && replyTo != null ? { replyTo: String(replyTo) } : {}) }));
+    if (id == null) return { error: 'could not post the question, so nothing was sent' };
+    await ingestAsks.add({ chatId: ev.chatId, ids: [String(id)], msg, ...askClock(expiresAt, shown.minutes, id, question, msgExpired(being, msg.name, text)) });
+    log.line?.(`[msg] ${being} → ${msg.name}: asked (#${id}) — waiting for an owner's yes / no${expiresAt != null ? `, ${minutesLeft(expiresAt - now())} min` : ''}`);
+    return { asked: true, name: msg.name };
+  }
+  // The reply action's limb (reply-actions runOne 'msg'): a refusal is said in the chat, recorded; true = asked or sent.
+  async function msgLimb(a, ev, being) {
+    const r = await msgRequest({ ev, being, term: a.target, text: a.text });
+    if (!r.error) return true;
+    log.line?.(`[msg] ${being} → ${a.target}: refused — ${r.error}`);
+    await msgSay(ev.chatId, `/msg: ${r.error}`, ev);
+    return false;
+  }
+
   // The yes / no to an open question: a reply to one of its posts, or a reaction on one. An owner answers the
   // ingest box's; a refused mention's is answered by whoever may wake its being (mayWake: the Operator, always, then
   // the being's allowed_users lists, which join), so an owner answers it whatever those lists say, even [].
@@ -4274,10 +4508,10 @@ export async function boot({
   // it ends in the log alone, no edit and no line in the chat. One with a post whose edit fails is said as a new line.
   async function expireAsk(ask) {
     await ingestAsks.take(ask);   // first: from here an answer is ordinary chat
-    const what = ask.being ? `@${ask.being}` : '/to';
+    const what = ask.msg ? '/msg' : ask.being ? `@${ask.being}` : '/to';
     const post = ask.post?.id != null ? ask.post : null;
     const edited = !!post && !askNoEdit.has(ask) && await editAskPost(ask.chatId, post.id, post.expired);
-    log.line?.(`[ingest] ${what} ${ask.chatId}: expired (#${ask.ids.join(' #')}) — ${ask.being ? `${ask.ev?.fromBeing ?? '?'}'s line` : 'the line'} not ${ask.being ? 'passed on' : 'dispatched'}${edited ? '' : post ? ' (said as a new line: the post could not be edited)' : ' (asked before expiry existed: nothing said in the chat)'}`);
+    log.line?.(`[ingest] ${what} ${ask.chatId}: expired (#${ask.ids.join(' #')}) — ${ask.msg ? `${ask.msg.being}'s message` : ask.being ? `${ask.ev?.fromBeing ?? '?'}'s line` : 'the line'} not ${ask.msg ? 'sent' : ask.being ? 'passed on' : 'dispatched'}${edited ? '' : post ? ' (said as a new line: the post could not be edited)' : ' (asked before expiry existed: nothing said in the chat)'}`);
     if (edited || !post) return;
     try { await sayOnce({ chatId: ask.chatId, text: post.expired, opts: { systemLine: true }, what: 'ingest' }); }
     catch (e) { log.line?.(`[ingest] ${what} ${ask.chatId}: ${e?.message ?? e}`); }
@@ -4289,7 +4523,7 @@ export async function boot({
     await ingestAsks.mark(ask, { shown: minutes });   // before the edit: a failed one is not tried again within the minute
     if (!(await editAskPost(ask.chatId, p.id, withCountdown(p.text, ask.expiresAt - at)))) {
       askNoEdit.add(ask);
-      log.line?.(`[ingest] ${ask.being ? `@${ask.being}` : '/to'} ${ask.chatId}: the post #${p.id} would not take an edit — its countdown stays as posted`);
+      log.line?.(`[ingest] ${ask.msg ? '/msg' : ask.being ? `@${ask.being}` : '/to'} ${ask.chatId}: the post #${p.id} would not take an edit — its countdown stays as posted`);
     }
   }
   function asksTick(at) {
@@ -4311,6 +4545,11 @@ export async function boot({
     if (!a) return;
     await ingestAsks.take(a.ask);
     const { chatId } = a.ask;
+    if (a.ask.msg) {
+      log.line?.(`[msg] ${a.ask.msg.being} → ${a.ask.msg.name}: ${a.yes ? 'approved' : 'dropped'} by ${ev.senderName ?? ev.senderId ?? '?'}`);
+      if (!a.yes) return void await msgSay(chatId, '🚫 dropped');
+      return void await msgSend(chatId, a.ask.msg);
+    }
     const what = a.ask.being ? `@${a.ask.being}` : '/to';
     log.line?.(`[ingest] ${what} ${chatId}: ${a.yes ? 'dispatched' : 'dropped'} by ${ev.senderName ?? ev.senderId ?? '?'}`);
     try { await sayOnce({ chatId, text: a.yes ? '✅ dispatched' : '🚫 dropped', opts: { systemLine: true }, what: 'ingest' }); }
@@ -4377,6 +4616,7 @@ export async function boot({
       for (const w of peerLiveness.values()) w.stop();   // stop probing the peer spines
       lagProbe.stop();
       spine.stop();
+      return background?.flush();   // its last state/background.json write: await it before removing the profile
     },
   };
 }

@@ -45,6 +45,62 @@ Handles must be disjoint across every node, or one mention wakes two. The
 identity of an account is its phone number, not its login, so renaming a login
 costs a WhatsApp re-link and buys nothing.
 
+### Telegram (with or without a number)
+
+A Telegram bot is **both ear and mouth** for every group and topic it is in. It
+needs no phone number and no Beeper: one token, one HTTPS long-poll
+(`getUpdates`), nothing inbound. Beeper and WhatsApp are optional.
+
+```yaml
+limbs:
+  telegram:
+    main:                         # one bot per node for now (the first block is used)
+      account: "my_egpt_bot"      # the bot's username (a label)
+```
+
+The token is not in `config.yaml`: it is `secrets/telegram-<name>.token`
+(`node setup/telegram-token.mjs main`). Who may command it is
+`networks.telegram.allowed_users` (Telegram numeric ids). Its chats are
+`tg:<chat id>`, and a forum topic is a chat of its own, `tg:<chat id>/<thread id>`.
+
+How it combines with the numbers above:
+
+- **Zero numbers + a Telegram bot** is a valid node: no Beeper, the bot hears and
+  answers (comment out `limbs.beeper`).
+- **One or two numbers**: Telegram is just another network. The `tg:` chats belong
+  to the bot, the Beeper chats to `primary` / `secondary`; the ear/mouth rule inside
+  each is unchanged. The bot never receives its own posts, so a being's line that
+  names a handle is fed back to the spine as the echo Beeper would deliver.
+
+
+## Linux: one system user per person
+
+A shape for public surfaces (a website chatbox) on a Linux node: each person who
+writes gets their own Linux user, and their home is their conversation. (Target
+shape; the pieces marked (planned) are not in the code yet.)
+
+- **Name:** `<org>.<user>`, lowercase, Linux-valid (`acme.jdoe`). The display title
+  of the conversation (`acme-W-jdoe-<Name>`) is separate; it never names the folder.
+- **Home = conversation:** `/home/<user>` IS that person's conversation folder.
+- **Persistent `/home`:** mounted from a data volume, so homes survive restarts and
+  image changes. `passwd` / `group` entries are recreated at container start from
+  a persistent map (planned); the image holds no users.
+- **Where egpt looks:** `conversations/<chatbox>` is a symlink to `/home`, so the
+  conversations are found where egpt expects them.
+- **Writing:** the egpt daemon writes into those homes through a shared group or
+  ACLs (each home keeps its owner; the daemon is not root).
+- **Hook (planned):** before dispatching a line, run a configured command for that
+  conversation, e.g. to refresh that person's credentials. The core runs the command
+  and nothing else; no domain logic lives in it.
+
+**Today's sandbox** (`setup/SANDBOX.md`, "Linux") is a different shape: one
+numbered uid per conversation folder (`egpt-box-N`, from 200000, in
+`state/box-users.tsv`), no `/etc/passwd` entry, a scratch home
+`/home/egpt-box-N`, the folder mounted in. This section is the target for the
+public surfaces: a named, persistent user whose real home is the conversation.
+It needs the persistent map and the hook above, and the box launcher's rule
+("target is `conversations/<surface>/<slug>`") to accept the symlinked layout.
+
 
 ## What runs on a node
 
@@ -120,6 +176,9 @@ answered), ends its background work — each being says so once where it ran —
 with 45; the session 0 daemon holds off, and the session 1 daemon spawns the spine, whose
 browsers need the desktop. At logoff Windows ends session 1, the OS drops `s1.claim`, and
 the session 0 daemon takes the node back within seconds. Locking does not hand back.
+`/upgrade full` in session 1 ends the daemon with 46 and the task's launcher runs it again;
+the leaving daemon writes `state/s1.renewing` while it still holds `s1.claim`, and the
+session 0 daemon holds off while that is under a minute old.
 
 Two spines on one `EGPT_HOME` would open two connections per token (every message
 ingested twice, answered twice), race `config/conversations.yaml` and
@@ -230,11 +289,33 @@ service is stopped and Disabled on both):
 | `egpt-beeper-secondary` | Running · Auto · the mouth | Running · Auto · the mouth |
 
 They got there by **migrations** (`migrations/0001`–`0005`), not by hand: each
-change is written once in the repo, `setup/upgrade.ps1` applies whatever is
-pending after every deploy, and each node records what it has applied in
-`state/migrations-applied.json`. `do`'s Beeper services and both nodes' session 1
+change is written once in the repo, every node applies whatever is pending
+whenever it upgrades (the daemon's `/upgrade`, manual or auto, plain or full,
+container nodes included; `setup/upgrade.ps1` runs it again on Windows), and
+each node records what it has applied in `state/migrations-applied.json`. A
+failed one stops the chain and is reported on the back-up line; the new code
+still starts. `do`'s Beeper services and both nodes' session 1
 task carried legacy names until then. A change to either node that is not a
 migration is how the two drift apart again.
+
+**Migrations that ask.** Most migrations are tied to the code and just run. One
+that changes the operator's own config or node policy (which beings exist, their
+model, mode and access, grants, compaction ratios, the admin channel) declares
+`approval = true`: an upgrade reports it as PENDING APPROVAL (runner exit 3; on
+the daemon path, one line per migration on the back-up message, with its summary
+and the commands) and does not apply or record it. The node answers with
+`/<handle> migrate approve <id>` or `/<handle> migrate decline <id>` (operator
+only; bare `/<handle> migrate` lists pending, approved, declined), or on a shell
+`node setup/migrate.mjs --approve <id>` / `--decline <id>`. Approve applies it
+and records it; decline records `declined` (time, by operator), and it is never
+proposed again. Only a migration that asks can be declined: a code-shape one
+cannot, because the code depends on it. A migration that does not apply to a node
+is not declined: it is left unapproved, and once the ledger records a newer
+migration as applied (applied, approved or already satisfied) it is QUIET: the
+runner marks it `PENDING APPROVAL (quiet: newer applied)` and exits 0 for it, the
+back-up message does not post it, and bare `/<handle> migrate` still lists it,
+marked quiet. Quiet is derived from the ledger on every run, never stored, and
+approve or decline still work on a quiet one.
 
 What still differs, measured, and why it is not being changed:
 
