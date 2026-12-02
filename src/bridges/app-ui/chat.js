@@ -1,0 +1,350 @@
+// chat.js — one chat: its messages (GET …/messages), live over SSE (…/events, resumed from the last seq), edits in place
+// by id; the composer sends text (POST …/messages) and files (POST …/files), each with a client id so a retry is safe.
+// Work messages (v0.6) are not shown: the header's badge says the newest one and opens the chat's work queue (work.js);
+// a footer under the being's last message says it too, its items on a tap.
+// Images open in the viewer over the chat (viewer.js): the chat's, from a message; a staged one, from its chip.
+// An upload whose save failed (file.failed, v0.7): a tap sends it again from the File this view still holds, else opens
+// the picker to choose it again.
+// Text selected in a bubble shows Quote (quote.js); a bubble held without a selection offers Quote message and Copy.
+import { api, upload, sendText, newId, chatPath, fileUrl, openInApp, BASE, MAX_FILE_BYTES, ApiError } from './api.js';
+import { h, header, hhmm, dayKey, dayLabel, size, showError } from './dom.js';
+import { renderMarkdown } from './markdown.js';
+import { readable, readerHref, remember } from './reader.js';
+import { composer } from './composer.js';
+import { asQuote, clip, selectionQuoter } from './quote.js';
+import { imageViewer } from './viewer.js';
+import { MARK } from './work.js';
+
+const GROUP_MS = 5 * 60_000;   // a sender's messages this close share one avatar
+const JUST_MS = 10 * 60_000;   // finished work keeps its ✓ this long
+const PRESS_MS = 500;           // a bubble held this long offers Quote message / Copy
+const PRESS_SLOP = 10;          // px a finger may drift meanwhile
+const IMG_RETRIES = 3;          // a thumbnail that fails loads again after 1, 2, 4 s
+const isImage = (mime) => /^image\//.test(mime ?? '');
+
+export function chatView(chatId) {
+  let chat = { emoji: '' };
+  const live = h('span', { class: 'live', title: 'live' });
+  const titleEl = h('span', { class: 'grow' }, '…');
+  const avatarEl = h('span', { class: 'avatar sm' });
+  const badge = h('a', { class: 'btn badge', href: `#/work/${encodeURIComponent(chatId)}` });
+  const list = h('div', { class: 'messages' });
+  const pendingBox = h('div', {});
+  const scroller = h('div', { class: 'scroll chat-scroll' }, list, pendingBox);
+  const picker = h('input', { type: 'file', multiple: true, class: 'hidden' });
+  const chips = h('div', { class: 'chips staged', hidden: true });
+  const box = composer({ key: `egpt-draft:${chatId}`, label: 'Message', onSend: send, above: chips,
+    lead: h('label', { class: 'icon', 'aria-label': 'Attach a file', title: 'Attach a file' }, '📎', picker) });
+  const bubbleOf = (n) => { for (let x = n; x && x !== list; x = x.parentNode) if (x.classList?.contains('bubble')) return x; return null; };
+  const quoter = selectionQuoter({
+    within: (r) => (bubbleOf(r.commonAncestorContainer) ? {} : null),
+    onQuote: (text) => box.add(`${asQuote(text)}\n\n`),
+  });
+  const menu = h('div', { class: 'pressmenu', hidden: true });
+  const pane = h('div', { class: 'reader-pane' }, scroller, quoter.button, menu);
+  const el = h('section', { class: 'view chat' }, header([avatarEl, titleEl, live], { back: '#/', actions: [badge] }), pane, box.el);
+
+  const shown = new Map();   // message id → { m, el }
+  let seq = 0, last = null, es = null, retry = null, fails = 0, gone = false, stick = true, queue = Promise.resolve();
+  let work = null, unbadge = null;   // the newest work message; the timer that ends its ✓
+  const foot = h('div', { class: 'workfoot', hidden: true });
+  let footAt = null, footOpen = false;   // the being's last row; the items listed
+  const staged = [];         // files picked, sent with the next Send
+  const thumbs = new Map();  // a staged image → its object URL
+  const uploaded = new Map();   // file id of an upload this view made → what was sent ({ file, text }), for a failed save
+  const resent = new Set();     // file ids sent again
+  let viewer = null;
+  const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; };
+  const keep = () => { if (stick) toBottom(); };
+  scroller.addEventListener('scroll', () => { stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; });
+
+  // Tap a file: an image opens in the viewer; markdown, text and HTML in the reader; any other the app downloads with its
+  // token and opens; a browser follows the link (the cookie). Not saved yet (ready: false): processing…, until its edit.
+  // Its save failed: failed — tap to retry (redraw: its message again).
+  function fileView(f, redraw) {
+    const href = fileUrl(f.id);
+    const open = (e) => openInApp(e, f);
+    if (f.failed) {
+      const retry = () => {
+        const sent = uploaded.get(f.id);
+        if (!sent) return picker.click();
+        uploaded.delete(f.id);
+        resent.add(f.id);
+        deliver({ file: sent.file, text: sent.text, id: newId() });
+        redraw();
+      };
+      return h('button', { type: 'button', class: 'filecard failed', onclick: retry }, h('span', { class: 'fileicon' }, '⚠️'),
+        h('span', { class: 'grow' }, h('span', { class: 'fname' }, f.name), h('span', { class: 'sub' }, resent.has(f.id) ? 'failed — sent again' : uploaded.has(f.id) ? 'failed — tap to retry' : 'failed — send again')));
+    }
+    if (f.ready === false) {
+      return h('div', { class: 'filecard' }, h('span', { class: 'fileicon' }, isImage(f.mime) ? '🖼️' : '📄'),
+        h('span', { class: 'grow' }, h('span', { class: 'fname' }, f.name), h('span', { class: 'sub' }, 'processing…')));
+    }
+    if (isImage(f.mime)) {
+      let tries = 0;
+      const img = h('img', { src: href, alt: f.name, loading: 'lazy', onload: keep,
+        onerror: () => { if (tries < IMG_RETRIES) setTimeout(() => { if (!gone) img.src = `${href}?try=${++tries}`; }, 1000 * 2 ** tries); } });
+      return h('a', { class: 'thumb', href, download: f.name, onclick: (e) => { e.preventDefault(); viewImages(f.id); } }, img);
+    }
+    const card = readable(f) ? { href: readerHref(chatId, f.id), onclick: () => remember(f) } : { href, download: f.name, onclick: open };
+    return h('a', { class: 'filecard', ...card },
+      h('span', { class: 'fileicon' }, '📄'),
+      h('span', { class: 'grow' }, h('span', { class: 'fname' }, f.name), h('span', { class: 'sub' }, `${size(f.size)} · ${f.mime}`)));
+  }
+
+  // Held on a bubble with no selection: Quote message (the whole text, clipped) and Copy. The tap that ends the hold is
+  // not a click on what is under it.
+  let pressing = null, swallow = false;
+  const stopPress = () => { clearTimeout(pressing); pressing = null; };
+  const closeMenu = () => { menu.hidden = true; document.removeEventListener('pointerdown', outside); };
+  function outside(e) { if (!menu.contains(e.target)) closeMenu(); }
+  function offer(m) {
+    if (document.getSelection()?.toString().trim()) return;
+    swallow = true;
+    const act = (f) => () => { closeMenu(); f(); };
+    menu.replaceChildren(
+      h('button', { type: 'button', onclick: act(() => box.add(`${asQuote(clip(m.text))}\n\n`)) }, 'Quote message'),
+      h('button', { type: 'button', onclick: act(() => (navigator.clipboard ? navigator.clipboard.writeText(m.text).catch(showError) : showError(new Error('Copy is not available here')))) }, 'Copy'));
+    menu.hidden = false;
+    document.addEventListener('pointerdown', outside);
+  }
+  scroller.addEventListener('scroll', stopPress);
+  function holdable(bubble, m) {
+    if (!m.text) return;
+    let at = null;
+    bubble.addEventListener('pointerdown', (e) => {
+      swallow = false;
+      stopPress();
+      if (e.button > 0) return;
+      at = { x: e.clientX ?? 0, y: e.clientY ?? 0 };
+      pressing = setTimeout(() => { pressing = null; offer(m); }, PRESS_MS);
+    });
+    bubble.addEventListener('pointermove', (e) => { if (pressing && Math.hypot((e.clientX ?? 0) - at.x, (e.clientY ?? 0) - at.y) > PRESS_SLOP) stopPress(); });
+    for (const t of ['pointerup', 'pointercancel']) bubble.addEventListener(t, stopPress);
+    bubble.addEventListener('click', (e) => { if (swallow) { swallow = false; e.preventDefault(); e.stopPropagation(); } }, true);
+  }
+
+  function fill(el, m) {
+    const mine = m.from === 'operator';
+    el.classList.toggle('streaming', m.done === false);
+    const bubble = h('div', { class: 'bubble' },
+      m.file ? fileView(m.file, () => fill(el, m)) : null,
+      m.text ? h('div', { class: 'md', html: renderMarkdown(m.text) }) : null,
+      h('div', { class: 'meta' }, m.note ? h('span', { class: 'tag' }, 'note') : null, m.edited ? 'edited · ' : null, hhmm(m.ts), m.done === false ? h('span', { class: 'dots' }, ' …') : null),
+      el === footAt ? foot : null);
+    holdable(bubble, m);
+    el.replaceChildren(...(mine ? [] : [h('span', { class: 'avatar' }, (m.emoji ?? chat.emoji) || '•')]), bubble);
+  }
+
+  // ⚙️ n running, or ✓ for JUST_MS once it finished; else nothing.
+  function drawBadge() {
+    clearTimeout(unbadge);
+    const w = work?.work;
+    const running = w?.state === 'running' ? (w.items ?? []).filter((x) => x.state === 'running').length : 0;
+    const left = w && w.state !== 'running' ? work.ts + JUST_MS - Date.now() : 0;
+    badge.textContent = running ? `⚙️ ${running} running` : `✓ ${w?.state ?? ''}`;
+    badge.hidden = !running && left <= 0;
+    if (!running && left > 0) unbadge = setTimeout(drawBadge, left);
+    drawFoot();
+  }
+  // As the badge: ⚙️ n running · the longest's minutes, or ✓ done: its titles (◦ ended); a tap lists every item.
+  function drawFoot() {
+    foot.hidden = badge.hidden;
+    if (foot.hidden) return;
+    const w = work.work, items = w.items ?? [];
+    const running = items.filter((x) => x.state === 'running');
+    const titles = items.filter((x) => x.state === w.state).map((x) => x.title).join(', ');
+    const said = w.state === 'running'
+      ? `${MARK.running} ${running.length} running${running.length ? ` · ${Math.max(...running.map((x) => x.minutes ?? 0))} min` : ''}`
+      : `${MARK[w.state] ?? '◦'} ${w.state}${titles ? `: ${titles}` : ''}`;
+    foot.replaceChildren(h('button', { type: 'button', class: 'worksum', 'aria-expanded': String(footOpen), onclick: () => { footOpen = !footOpen; drawFoot(); keep(); } }, said),
+      ...(footOpen ? [h('ul', { class: 'workitems' }, items.map((x) => h('li', {}, `${MARK[x.state] ?? '◦'} ${x.title} · ${x.state} · ${x.minutes ?? 0} min`)))] : []));
+  }
+  drawBadge();
+
+  // A message new (appended, under its day) or known (redrawn in place: an edit, a stream's update, its settling).
+  function upsert(m) {
+    if (m.kind === 'work') {
+      if (!work || m.seq >= work.seq) { work = m; drawBadge(); }
+      return;
+    }
+    const had = shown.get(m.id);
+    if (had && m.seq < had.m.seq) return;   // an older copy (a POST's answer after its edit came)
+    if (had) { had.m = m; fill(had.el, m); return keep(); }
+    let cont = false;
+    if (!last || dayKey(last.ts) !== dayKey(m.ts)) list.append(h('div', { class: 'day' }, h('span', {}, dayLabel(m.ts))));
+    else cont = last.from === m.from && m.ts - last.ts < GROUP_MS;
+    const row = h('div', { class: `msg ${m.from === 'operator' ? 'mine' : 'theirs'}${cont ? ' cont' : ''}` });
+    if (m.from !== 'operator') footAt = row;
+    fill(row, m);
+    list.append(row);
+    shown.set(m.id, { m, el: row });
+    last = m;
+    if (m.from === 'operator') stick = true;
+    keep();
+  }
+
+  function connect() {
+    clearTimeout(retry);
+    es?.close();
+    es = new EventSource(`${BASE}${chatPath(chatId)}/events?since=${seq}`);
+    es.onopen = () => { fails = 0; live.classList.add('on'); };
+    es.onmessage = (e) => { const m = JSON.parse(e.data); seq = Math.max(seq, m.seq); upsert(m); };
+    es.onerror = () => {
+      live.classList.remove('on');
+      if (es?.readyState !== EventSource.CLOSED) return;   // the browser reconnects by itself, from the last id
+      es = null;
+      later();
+    };
+  }
+  const later = () => { if (!gone) retry = setTimeout(catchUp, Math.min(30_000, 1000 * 2 ** fails++)); };
+  // A stream the browser gave up on: the read says why (a 401 renews the session, api.js); what was missed, then a new stream.
+  async function catchUp() {
+    if (gone) return;
+    try {
+      const r = await api(`${chatPath(chatId)}/messages?since=${seq}`);
+      if (gone) return;
+      for (const m of r.messages) upsert(m);
+      seq = Math.max(seq, r.seq);
+      connect();
+    } catch (e) {
+      showError(e);
+      if (e.status !== 401 && e.status !== 404) later();
+    }
+  }
+  const onShow = () => { if (!document.hidden && !es && !gone) { clearTimeout(retry); catchUp(); } };
+  document.addEventListener('visibilitychange', onShow);
+
+  // An image's chip: its thumbnail, a tap previews it.
+  function drawChips() {
+    chips.replaceChildren(...staged.map((f) => {
+      const label = `${f.name} · ${size(f.size)}`;
+      const x = h('button', { type: 'button', class: 'x', 'aria-label': `Remove ${f.name}`, onclick: () => unstage(f) }, '×');
+      return thumbs.has(f)
+        ? h('span', { class: 'chip pic' }, h('button', { type: 'button', class: 'peek', 'aria-label': `Preview ${f.name}`, onclick: () => previewStaged(f) }, h('img', { src: thumbs.get(f), alt: '' }), label), x)
+        : h('span', { class: 'chip' }, `📎 ${label}`, x);
+    }));
+    chips.hidden = !staged.length;
+  }
+  const release = (f) => { const u = thumbs.get(f); if (u) URL.revokeObjectURL(u); thumbs.delete(f); };
+  function unstage(f) {
+    const i = staged.indexOf(f);
+    if (i >= 0) staged.splice(i, 1);
+    release(f);
+    drawChips();
+  }
+  picker.addEventListener('change', () => {
+    for (const f of picker.files) { staged.push(f); if (isImage(f.type)) thumbs.set(f, URL.createObjectURL(f)); }
+    picker.value = '';
+    drawChips();
+    box.input.focus();
+  });
+
+  function view(items, at) {
+    if (viewer || at < 0) return;
+    viewer = imageViewer(items, at, () => { viewer = null; });
+    el.append(viewer.el);
+  }
+  // The chat's images, from the one tapped, each with Download (the app's, or the link).
+  function viewImages(fileId) {
+    const files = [...shown.values()].map(({ m }) => m.file).filter((f) => f && f.ready !== false && isImage(f.mime));
+    view(files.map((f) => ({ src: fileUrl(f.id), name: f.name,
+      actions: () => [h('a', { class: 'btn', href: fileUrl(f.id), download: f.name, onclick: (e) => openInApp(e, f) }, 'Download')] })),
+    files.findIndex((f) => f.id === fileId));
+  }
+  function previewStaged(file) {
+    const files = staged.filter((f) => thumbs.has(f));
+    view(files.map((f) => ({ src: thumbs.get(f), name: f.name,
+      actions: () => [h('button', { type: 'button', class: 'btn', onclick: () => { unstage(f); viewer?.close(); } }, 'Remove')] })),
+    files.indexOf(file));
+  }
+
+  // Text alone is a message; with files, each file is one, the text the first one's caption.
+  function send() {
+    if (!box.input.value.trim() && !staged.length) return;
+    const files = staged.splice(0);
+    files.forEach(release);
+    const text = box.take();
+    drawChips();
+    if (!files.length) deliver({ text, id: newId() });
+    const batch = files.length > 1 ? newId() : null;
+    files.forEach((file, i) => deliver({ file, text: i === 0 && text.trim() ? text : '', id: newId(), batch: batch && { id: batch, count: files.length, index: i } }));
+  }
+
+  // Shown at once as sending; sent in order; on failure the node's answer, Retry (the same client id) and Discard.
+  function deliver(p) {
+    const status = h('span', {}, p.file ? 'uploading…' : 'sending…');
+    const acts = h('span', { class: 'acts' });
+    const row = h('div', { class: 'msg mine sending' }, h('div', { class: 'bubble' },
+      p.file ? h('div', { class: 'filecard' }, h('span', { class: 'fileicon' }, '📎'), h('span', { class: 'grow' }, h('span', { class: 'fname' }, p.file.name), h('span', { class: 'sub' }, size(p.file.size)))) : null,
+      p.text ? h('div', { class: 'md', html: renderMarkdown(p.text) }) : null,
+      h('div', { class: 'meta' }, status, acts)));
+    pendingBox.append(row);
+    stick = true;
+    toBottom();
+    const attempt = async () => {
+      row.classList.remove('failed');
+      status.textContent = p.file ? 'uploading…' : 'sending…';
+      acts.replaceChildren();
+      try {
+        if (p.file && p.file.size > MAX_FILE_BYTES) throw new ApiError(413, `${p.file.name} is ${size(p.file.size)}; the node takes up to ${size(MAX_FILE_BYTES)}`);
+        const { message } = p.file
+          ? await upload(chatId, p.file, p.text, p.id, p.batch)
+          : await sendText(chatId, p.text, p.id);
+        row.remove();
+        box.settled(p.text);
+        if (p.file && message.file) uploaded.set(message.file.id, { file: p.file, text: p.text });
+        upsert(message);
+        const had = shown.get(message.id);
+        if (had?.m.file?.failed) fill(had.el, had.m);   // its failure came before this answer: now it can be retried
+      } catch (e) {
+        row.classList.add('failed');
+        status.textContent = e.message;
+        acts.replaceChildren(
+          ...(e.status === 413 ? [] : [h('button', { type: 'button', class: 'link', onclick: () => { queue = queue.then(attempt); } }, 'Retry')]),
+          h('button', { type: 'button', class: 'link', onclick: () => { row.remove(); box.settled(p.text); } }, 'Discard'));
+      }
+      keep();
+    };
+    queue = queue.then(attempt);
+  }
+
+  // Off to the reader scrolled up: back here, the same place (sessionStorage, read once).
+  const scrollKey = `egpt-scroll:${chatId}`;
+  function scrolled() {
+    try { const v = sessionStorage.getItem(scrollKey); sessionStorage.removeItem(scrollKey); return v == null ? null : Number(v); } catch (e) { showError(e); return null; }
+  }
+  function keepScroll() {
+    try { if (!stick && /^#\/view\//.test(location.hash)) sessionStorage.setItem(scrollKey, String(scroller.scrollTop)); } catch (e) { showError(e); }
+  }
+
+  (async () => {
+    try {
+      const [chats, first] = await Promise.all([api('chats'), api(`${chatPath(chatId)}/messages?since=0`)]);
+      if (gone) return;
+      chat = chats.find((c) => c.id === chatId) ?? chat;
+      titleEl.textContent = chat.title ?? chatId;
+      avatarEl.textContent = chat.emoji || '•';
+      for (const m of first.messages) upsert(m);
+      seq = first.seq;
+      const back = scrolled();
+      if (back == null) toBottom();
+      else { scroller.scrollTop = back; stick = scroller.scrollHeight - back - scroller.clientHeight < 80; }
+      connect();
+    } catch (e) { showError(e); titleEl.textContent = chatId; }
+  })();
+
+  return {
+    el,
+    chatId,
+    onResize: keep,
+    dispose() {
+      keepScroll();
+      gone = true; clearTimeout(retry); clearTimeout(unbadge); es?.close(); es = null; document.removeEventListener('visibilitychange', onShow);
+      stopPress(); closeMenu(); quoter.dispose();
+      box.dispose();
+      viewer?.dispose();
+      staged.forEach(release);
+    },
+  };
+}

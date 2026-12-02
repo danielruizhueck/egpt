@@ -8,7 +8,7 @@
 // the claude session factory, conv-state IO), so boot() itself is testable
 // end-to-end against fakes — the real services + real warm pool, fakes only at
 // the transport + process boundary (tests/spine-boot.test.mjs).
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { readFile, writeFile, mkdir, unlink, readdir, rename, stat } from 'node:fs/promises';
 import { join, basename, extname, isAbsolute } from 'node:path';
 import { spawnSync, spawn, execFile } from 'node:child_process';
@@ -23,6 +23,8 @@ import { startTelegramBridge, readTelegramToken, isTelegramChatId, topicGroupOf 
 import { startHttpBridge, isHttpChatId, httpClientOf, renderTopicTitle, chatboxesOf, identityModeOf, json as httpJson, readBody as httpReadBody } from '../bridges/http.mjs';
 import { AYDE_USERS_FILE } from '../bridges/http-ayde.mjs';
 import { createSecretSessions, createSecretsPage, createSecretsDoor, createSecretLink, secretScreens } from '../bridges/http-secrets.mjs';
+import { startAppBridge, isAppChatId, APP_PREFIX } from '../bridges/app.mjs';
+import { createAppDevices } from '../bridges/app-devices.mjs';
 import { shellTokenFrom } from '../shell/auth.mjs';
 import { readSecret, SHELL_TOKEN_FILE } from '../secrets.mjs';
 // THE MOUTH LINK (operator 2026-09-05): the peer spine holding the OTHER Beeper account, the
@@ -55,7 +57,7 @@ import { Room, CONVERSATIONS_ROOT, ROOMS_ROOT, AGENTS_ROOT, HEARTBEATS_DIR, CHAT
 import { loadAdapterModule } from '../adapters/registry.mjs';
 import {
   CONV_YAML_PATH, readState as readConvState, writeState as writeConvState, slugDir, getContact, residentsOf, answersIn, resolveTarget, MSG_SKIP_SURFACES, conversationPathOf, LOBBY_SLUG, fixedSlugFor,
-  aliasMouthInfo, setAliasMouthChat, mutateState, moveChatId, isForkEntry,
+  aliasMouthInfo, setAliasMouthChat, mutateState, moveChatId, isForkEntry, aliasContact, getBeing, recentContacts, sanitizeSlug,
 } from '../conversations-state.mjs';
 import { createStopGuard, STOP_FILE, stopFilePresent, writeStopFile, anyChannel, pauseNotice, normalizeLine } from '../stop-guard.mjs';
 import { createFloodBan } from '../flood-ban.mjs';
@@ -67,7 +69,7 @@ import { echoRank } from './echo-priority.mjs';
 import { shortChatId } from '../bridges/chat-id.mjs';
 import { createContacts } from './contacts.mjs';
 import { createAccumReader } from './accum.mjs';
-import { createGating } from './gating.mjs';
+import { createGating, resolveMode } from './gating.mjs';
 // createRouter + THE wake vocabulary. wakeTokens is the ONE rule for "which @tokens address this
 // agent" (declared `handles:`, else the map key) — imported, not re-implemented, so the persona
 // wake set boot hands the ports and the router's own @token scan can never disagree again.
@@ -78,7 +80,7 @@ import { createTranscript } from './transcript.mjs';
 import { createSender, makeOutbound } from './sender.mjs';
 import { createBrainPool, isSandboxContradiction, globalReadPathsOf, sandboxOauthTokenOf, parseIdleTtl } from './brainpool.mjs';
 import { createRoomRelay } from './room-relay.mjs';
-import { createIdentityScope } from './identity-scope.mjs';
+import { createIdentityScope, scopePinOf } from './identity-scope.mjs';
 import { createPeerLiveness, tcpProbe } from './peer-liveness.mjs';
 import { fanoutInbound } from './bridge-fanout.mjs';
 // THE routing table's own two readings (operator 2026-08-31): which chats are TRANSIT (a
@@ -131,6 +133,7 @@ import { isSilenceReply, mentionStatus } from '../auto-mode.mjs';
 import { isBrainFailureResult } from '../brain-errors.mjs';
 import { createBrowserScreens } from '../tools/browser-screens.mjs';
 import { createScreenTunnel } from '../tools/screen-tunnel.mjs';
+import { createFrontDoor, frontDoorOf, upstreamOf } from '../tools/front-door.mjs';
 import { logLine, languagePack, fill } from '../tools/template.mjs';
 
 // STRAY WHISPER-SERVER REAP (operator 2026-07-10): dropping `local` from a
@@ -149,6 +152,7 @@ import { logLine, languagePack, fill } from '../tools/template.mjs';
 //   2. a spine whose ACTIVE transcription profile still lists a whisper-server-local engine
 //      in fallback_order — that engine lazily spawns + supervises its own.
 const WHISPER_DEFAULT_PORT = 8089;   // mirrors src/tools/whisper-server.mjs (port = 8089)
+const EGPT_VERSION = (() => { try { return JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version ?? '?'; } catch { return '?'; } })();
 
 // The active transcription_service profile (transcription_service[use_config]) — the same
 // resolution src/spine/transcription.mjs uses; {} when unset.
@@ -1157,6 +1161,7 @@ export async function boot({
   // per-request inside it) binds through here. Defaults to the real spawner; tests inject a
   // fake so a boot with synthesizer.enabled NEVER binds a real port (see below).
   startSynthesizerServer: startSynthesizerServerFn = startSynthesizerServer,
+  createFrontDoor: createFrontDoorFn = createFrontDoor,   // limbs.app.front_door's Caddy; tests inject a fake so nothing is fetched or spawned
 
   ingest = true,                      // watch EGPT_HOME/state/ingest for /restart, /upgrade, /rewind (tests pass false)
   exit = (code) => process.exit(code),// how a lifecycle command leaves (the daemon respawns on 42/43/44)
@@ -2505,6 +2510,115 @@ ${more}`, 'utf8');
     }, { start: startHttpBridge });
     return sendGuard.wrap({ ...port, owns: isHttpChatId });
   })();
+  // THE APP LIMB (limbs.app: bind, port, public_url, apk_dir, front_door): egpt-android (src/bridges/app.mjs). A device paired by /pair
+  // (app-devices.mjs) is the operator; one conversation per being, app:<being>, seeded with it (strangerSeedOf).
+  // Same port adapter and send guard. Absent ⇒ null.
+  const appBlock = cfg.limbs?.app && typeof cfg.limbs.app === 'object' && !Array.isArray(cfg.limbs.app) ? cfg.limbs.app : null;
+  const alog = (m) => log.line?.(`[app] ${m}`);
+  if (appBlock && !Number.isInteger(appBlock.port)) alog('limbs.app has no port — not wired');
+  const appDevices = appBlock && Number.isInteger(appBlock.port) ? createAppDevices({ path: join(EGPT_HOME, 'state', 'app-devices.json'), now, log: alog }) : null;
+  await appDevices?.load();
+  // A being on this node by key, else by handle: { key, handle, name, emoji }, or null.
+  const appBeingOf = (word) => {
+    const w = String(word ?? '').toLowerCase();
+    const local = Object.entries(agents()).filter(([k, a]) => isLocalAgent(k, a));
+    const [key, a] = local.find(([k]) => k.toLowerCase() === w) ?? local.find(([k, x]) => wakeTokens(k, x).includes(w)) ?? [];
+    if (!key) return null;
+    const handle = wakeTokens(key, a)[0] ?? key;
+    return { key, handle, name: labelOf(key) || handle, emoji: bodyEmojiOf(key) };
+  };
+  // A DOOR (API v0.3): an app chat that is an alias of one of this node's conversations (a /join room's shape), held in
+  // that conversation's own bucket, so its lines (entering as that surface's) share its folder and being thread.
+  // A door's { surface, conversation, title } now, or null.
+  const appDoorOf = (state, chatId) => {
+    for (const [surface, bucket] of Object.entries(state?.contacts ?? {})) {
+      const to = bucket?.[chatId]?.aliasOf;
+      if (to && bucket[to]) return { surface, conversation: `${surface}/${to}`, title: bucket[to].pushedName || bucket[to].slug };
+    }
+    return null;
+  };
+  // What a door may open for a being: the conversations it is resident in (any, for a being pinned to one instance by
+  // scope:, which its handle wakes anywhere) and not off, newest transcript first. Not the
+  // app's own chats, the console's rooms, a pinned being's own conversation, or a /split (another thread in its parent's folder).
+  const appConversations = (state, being) => recentContacts(state, { limit: Infinity, recencyOf: (surface, slug) => statSync(Room.forChat(surface, slug).transcriptPath, { throwIfNoEntry: false })?.mtimeMs ?? 0 })
+    .filter((r) => !['app', 'room', 'agent'].includes(r.surface) && !isForkEntry(r.entry) && (answersIn(r.entry, being) || !!scopePinOf(being, getConfig()))
+      && resolveMode(getBeing(state, r.surface, r.jid, being), being, getConfig()).mode !== 'off')
+    .map((r) => ({ conversation: `${r.surface}/${r.jid}`, title: r.pushedName, surface: r.surface }));
+  let appHead = null;
+  const appStatus = () => {
+    const limbs = { beeper: [...bridgeByEndpoint.values()], telegram: [telegramPort].filter(Boolean), http: [httpPort].filter(Boolean) };
+    const health = { spine: 'ok', ...Object.fromEntries(Object.entries(limbs).filter(([, ps]) => ps.length).map(([k, ps]) => [k, ps.every((p) => p.isAlive?.() !== false) ? 'ok' : 'down'])) };
+    return {
+      node: node_name, version: EGPT_VERSION, head: (appHead ??= shortSha()), uptime_s: Math.round(process.uptime()),
+      beings: Object.entries(agents()).filter(([k, a]) => isLocalAgent(k, a)).map(([k]) => appBeingOf(k)).map(({ handle, emoji, name }) => ({ handle, emoji, name })),
+      background: liveBackground().map((t) => ({ being: t.being, title: t.description, minutes: Math.floor((now() - t.since) / 60_000) })),
+      health,
+    };
+  };
+  // The node's background work and heartbeats for an operator's app (API v0.7): the registry's (background.mjs) and the
+  // heartbeat loader's, each chat named from the contacts registry, each being by its handle.
+  const appHandle = (key) => (key ? appBeingOf(key)?.handle ?? key : null);
+  const appWorkItem = (state, x) => ({ ...x, being: appHandle(x.being), chat: { ...x.chat, title: x.chat.title ?? getContact(state, x.chat.surface, x.chat.id)?.entry?.pushedName ?? null } });
+  const appBeat = (state, { ns, being, ...b }) => {
+    const at = ns ? chatIdForEntity(state, ns) : null, slug = ns?.slice(ns.indexOf('/') + 1);
+    const chat = !ns ? null : at ? { surface: at.surface, id: at.chatId, title: getContact(state, at.surface, at.chatId)?.entry?.pushedName ?? slug } : { surface: ns.slice(0, ns.indexOf('/')), id: null, title: slug };
+    return { ...b, chat, being: appHandle(being) };
+  };
+  let appWorkChanged = () => {};
+  const appPort = appDevices && await (async () => {
+    const port = await createBeeperBridgePort({
+      ...sharedBridgeOpts,
+      bind: appBlock.bind, port: appBlock.port, devices: appDevices, now,
+      node: () => ({ name: node_name, version: EGPT_VERSION }),
+      status: appStatus,
+      beingOf: appBeingOf,
+      onChat: async ({ chatId, chatName }) => {
+        if (!await contacts.resolve('app', chatId, { chatName, seed: strangerSeedOf({ surface: 'app', chatId }) })) throw new Error(`${chatId}: no conversation folder`);
+      },
+      conversations: async (being) => appConversations(await _loadState(), being),
+      // The door's alias, written as a side room's is (createAliasedSideGroup): under the registry's lock, its own log beside the chat's.
+      onDoor: async ({ chatId, being, conversation }) => {
+        const at = appConversations(await _loadState(), being).find((c) => c.conversation === conversation);
+        if (!at) return null;
+        const to = conversation.slice(at.surface.length + 1);
+        await mutateState(_writeState, async () => {
+          const state = await _loadState();
+          if (state.contacts?.[at.surface]?.[chatId]?.aliasOf === to) return;
+          await _writeState(aliasContact(state, at.surface, chatId, to, { transcript: sanitizeSlug(`${appBeingOf(being).handle}.${at.title}`) }));
+          alog(`door ${chatId}: an alias of ${conversation}`);
+        });
+        return { surface: at.surface, conversation, title: at.title };
+      },
+      doorOf: async (chatId) => appDoorOf(await _loadState(), chatId),
+      folderOf: async (chatId) => {
+        const surface = appDoorOf(await _loadState(), chatId)?.surface ?? 'app';
+        const slug = await contacts.resolve(surface, chatId);
+        return slug ? slugDir(surface, slug) : null;
+      },
+      nodeWork: {
+        list: async () => { const state = await _loadState(); return (background?.work() ?? []).map((x) => appWorkItem(state, x)); },
+        onChange: (fn) => { appWorkChanged = fn; },
+      },
+      heartbeats: {
+        list: async () => { const state = await _loadState(); return heartbeatLoader.beats().map((b) => appBeat(state, b)); },
+        act: async (id, action, device) => {
+          const b = action === 'run' ? heartbeatLoader.runNow(id, device) : await heartbeatLoader.pause(id, action === 'pause', device);
+          return b && appBeat(await _loadState(), b);
+        },
+      },
+      apkDir: appBlock.apk_dir ? (isAbsolute(String(appBlock.apk_dir)) ? String(appBlock.apk_dir) : join(EGPT_HOME, String(appBlock.apk_dir))) : null,
+      operatorName: appBlock.operator_name,
+      onLog: alog,
+    }, { start: startAppBridge });
+    return sendGuard.wrap({ ...port, owns: isAppChatId });
+  })();
+  // limbs.app.front_door: the limb's HTTPS door, a Caddy the spine keeps running. Not awaited: a first start fetches it.
+  const frontDoorCfg = appPort ? frontDoorOf(appBlock) : null;
+  if (frontDoorCfg?.error) log.line?.(`[caddy] limbs.app.front_door: ${frontDoorCfg.error} — not started`);
+  const frontDoor = frontDoorCfg && !frontDoorCfg.error
+    ? createFrontDoorFn({ egptHome: EGPT_HOME, ...frontDoorCfg, upstream: upstreamOf(appBlock.bind, appBlock.port), log: (m) => log.line?.(`[caddy] ${m}`) })
+    : null;
+  frontDoor?.start().catch((e) => log.line?.(`[caddy] not started: ${e?.message ?? e}`));
   // /<handle> secret: with limbs.http.public_url the http limb serves the page; else a cloudflared quick tunnel (the browser
   // screens' tools/screen-tunnel.mjs, its own state dir) to THE DOOR, a loopback listener that serves nothing but /secret/…
   const secretLog = (m) => log.line?.(`[secrets] ${m}`);
@@ -2513,7 +2627,7 @@ ${more}`, 'utf8');
     sessions: secretSessions, door: secretDoor, httpLimb: () => !!httpPort,
     tunnel: createScreenTunnel({ egptHome: EGPT_HOME, stateDir: 'secret-link', screens: secretScreens({ door: secretDoor, sessions: secretSessions }), graceMs: 10_000, idleMs: 60_000, log: secretLog }),
   });
-  const limbPorts = [telegramPort, httpPort].filter(Boolean);
+  const limbPorts = [telegramPort, httpPort, appPort].filter(Boolean);
   // Bridge instances, keyed by ENDPOINT — the (base_url, token) pair, not the token alone
   // (operator 2026-09-02). The token was a sufficient key only while every connection reached
   // the SAME Beeper Desktop; two Desktops on one node are two different addresses, and keying
@@ -3031,6 +3145,8 @@ ${more}`, 'utf8');
     onBeing: beingLink,
     onLog: (m) => log.line?.(`[shell] ${m}`),
   }));
+  // A chat the console or a limb (tg:, http:, app:) owns: never a Beeper connection's.
+  const limbOwns = (c) => shellPort.owns(c) || limbPorts.some((l) => l.owns(c));
 
   // THE SPEAKING HALF, built after the limb because it asks the limb which chat ids are the
   // console's (a shell/room id is not a Beeper chat and is never routed). Handed to createSender
@@ -3052,7 +3168,7 @@ ${more}`, 'utf8');
   // The read is one load per routed reply; the write only when a cold alias just got its first id
   // (setAliasMouthChat returns the same state otherwise, so writeState is skipped).
   const peerMouth = makePeerMouth({
-    peer: peerSpine, bridge, bridgeOf: rawBridgeOf, owns: (c) => shellPort.owns(c) || limbPorts.some((l) => l.owns(c)),
+    peer: peerSpine, bridge, bridgeOf: rawBridgeOf, owns: limbOwns,
     localMouth: localMouthAvailable ? localMouthFor : null,
     mouthRoomFor: async (chatId) => aliasMouthInfo(await _loadState(), chatId),
     rememberMouthRoom: async (chatId, mouthChatId) => {
@@ -3225,7 +3341,9 @@ ${more}`, 'utf8');
   // A chatbox session's is its client's being, which any visitor may wake there (allowed_users), and
   // no public commands (commands read it, a line earlier too). With a team topic it is `mention`: the
   // visitor's every line addresses it (http.mjs replyToBeing), the team's only when they name it.
+  // An app chat's (app:<being>) is its being, on.
   const strangerSeedOf = (ev) => {
+    if (ev?.surface === 'app') { const b = appBeingOf(String(ev.chatId ?? '').slice(APP_PREFIX.length)); return b ? { agents: { [b.key]: { ...STRANGER_SEED } } } : null; }
     const client = ev?.surface === 'http' ? chatboxesOf(getConfig())[httpClientOf(ev.chatId)] : null;
     const chatbox = client?.being;
     if (chatbox) return { agents: { [chatbox]: { ...STRANGER_SEED, ...(client.team_group != null ? { mode: 'mention' } : {}), allowed_users: ['*'] } }, public_commands: [] };
@@ -3581,7 +3699,9 @@ ${more}`, 'utf8');
   // …and how a finished one ended, as its session's CLI said it (operator 2026-10-31) — read from that conversation's keys.
   const backgroundOutcome = ({ being, chatId, taskId }) => pool.stats().keys.filter((k) => convOfWarm(k).being === being && convOfWarm(k).chatId === chatId).map((k) => pool.outcome(k, taskId)).find(Boolean) ?? null;
   // What this node is handling, in state/background.json (src/spine/background.mjs). Real-node only (tests: backgroundFile).
-  const background = (ingest || backgroundFile) ? createBackgroundRegistry({ path: backgroundFile ?? join(EGPT_HOME, 'state', 'background.json'), node: node_name, liveAgents: liveBackground, now, onLog: (m) => log.line?.(`[background] ${m}`) }) : null;
+  // A task starting or ending reaches the operator's app (limbs.app, /app/events) as it does.
+  const appWork = appPort ? (x) => { _loadState().then((state) => appWorkChanged(appWorkItem(state, x))).catch((e) => log.line?.(`[app] node work: ${e?.message ?? e}`)); } : undefined;
+  const background = (ingest || backgroundFile) ? createBackgroundRegistry({ path: backgroundFile ?? join(EGPT_HOME, 'state', 'background.json'), node: node_name, liveAgents: liveBackground, outcomeOf: backgroundOutcome, onWork: appWork, now, onLog: (m) => log.line?.(`[background] ${m}`) }) : null;
   await background?.load();
   // EGPT_SELF_UPDATE=off: neither update service exists — the test suite sets it (tests/setup-egpt-home.mjs),
   // or every ingest boot would probe the real Beeper, fetch the real checkout, and could restart them.
@@ -3626,6 +3746,7 @@ ${more}`, 'utf8');
     beeperUpdate,                                     // /update beeper
     migrate: (args) => runMigrationsChild({ egptHome: EGPT_HOME, args, log: (m) => log.line?.(`[migrate] ${m}`) }),   // /migrate: the runner, through the daemon's own child helper
     secretLink,                                       // /<handle> secret [name | confirm <code>]: the secrets page's link (public_url or a tunnel) and its chat confirmation
+    appDevices,                                       // /<handle> pair [device], /<handle> devices [revoke <device>]: the app limb's paired devices
     floodBan,                                         // /unban + /bans — the SAME in-memory instance the bridges observe into
     background,                                       // the operator's bare /agents lists it
     send: commandTranscript.send,
@@ -3988,7 +4109,7 @@ ${more}`, 'utf8');
   // `what`: the log prefix — '[heartbeat] <beat>' or '[closed]' (a closed chat's message, said before anything arrives).
   const placeChat = async (chatId, what) => {
     if (connectionOfBridge.size < 2) return;
-    if (!chatId || shellPort.owns(chatId) || connectionHolding(chatId)) return;
+    if (!chatId || limbOwns(chatId) || connectionHolding(chatId)) return;
     for (const [b, connection] of connectionOfBridge) {
       let raw = null;
       try { raw = await b.chatRaw?.(chatId); } catch { /* unreadable on this connection — ask the next */ }
@@ -4595,6 +4716,7 @@ ${more}`, 'utf8');
     spine, bridge, shellPort, pool, peerNodes,           // shellPort: the second LIMB — exposed so its regulation is assertable, like bridge's
     telegramPort,                                        // null unless limbs.telegram is wired
     httpPort,                                            // null unless limbs.http is wired
+    appPort, appDevices,                                 // null unless limbs.app is wired
     get cfg() { return cfg; },                           // the LIVE config (swapped by applyConfig)
     peerMouth,                                           // null on a node with no peer_spine — exposed for the same reason: "absent means absent" is assertable
     noticeToAdmin,                                       // the notice compaction says (log_to_group, else admin_channel) — exposed so it is assertable without a cooling timer
@@ -4615,6 +4737,7 @@ ${more}`, 'utf8');
       shellPort.stop();            // close the console listener + the seated editor's socket
       for (const w of peerLiveness.values()) w.stop();   // stop probing the peer spines
       lagProbe.stop();
+      frontDoor?.stop();
       spine.stop();
       return background?.flush();   // its last state/background.json write: await it before removing the profile
     },

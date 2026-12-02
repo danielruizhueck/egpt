@@ -846,7 +846,7 @@ export const CONFIG_SCHEMA = {
 
   limbs: `
     The node's conversational I/O transports, one block each (operator
-    2026-10-23): beeper, telegram and the http chatbox. Restart-only.
+    2026-10-23): beeper, telegram, the http chatbox and the app. Restart-only.
 
     Not the /book and /email action limbs (agents.<name>.actions,
     src/spine/reply-actions.mjs): those are not configured here.
@@ -1214,6 +1214,39 @@ export const CONFIG_SCHEMA = {
         as they are (nginx and Apache do by default), e.g.
           nginx:  location /ayde/ { proxy_pass http://edw.example.internal:8095; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; }
           Apache: ProxyPass /ayde/ http://edw.example.internal:8095/ayde/  (mod_proxy adds X-Forwarded-For)
+      app
+        { bind, port, public_url, front_door }: egpt-android's door to this node (src/bridges/app.mjs, API v0.1),
+        plain HTTP on bind (default 127.0.0.1):port under /app/, HTTPS in front (front_door, or a proxy). /<handle> pair
+        [device] gives a one-time 8-digit code (10 minutes) and public_url; the app trades it at POST
+        /app/pair for a token, kept only as its sha256 in <EGPT_HOME>/state/app-devices.json.
+        /<handle> devices lists them, /<handle> devices revoke <device> ends one. A paired device is
+        the operator. One conversation per being: chat id app:<being>, folder conversations/app/,
+        seeded with that being on. Files both ways (API v0.2): a being's /media arrives as a message
+        with a file, served from that conversation's folder only; the app's uploads (≤ 50 MB) are
+        saved under its media/ like any limb's.
+        apk_dir     optional, no default: a folder (absolute, or relative to EGPT_HOME) holding
+                    latest.json { versionName, versionCode, file } next to the APK it names (file: a
+                    name inside apk_dir). GET /app/update offers it, GET /app/files/<file_id> serves
+                    it. Unset, or no latest.json: 404 (no update).
+        operator_name optional, default "operator": the sender name the operator's lines enter under
+                    (transcripts, the being's prompt, accumulated context), as on WhatsApp ("An").
+                    Display only: the API's from stays "operator", and so does the identity
+                    (userId) the operator is authorized by.
+        public_url  optional: the URL /<handle> pair names. Default with front_door: https://<domain>
+                    (:<port> when not 443); else unset.
+        front_door  optional, no default: { caddy: { domain, port: 443, email: null, bin: null } }, the
+                    limb's HTTPS door kept by the spine (src/tools/front-door.mjs). Its Caddy: bin (an
+                    absolute path) when set; else /usr/local/bin/caddy when it runs and is the pinned
+                    version (the docker image's, allowed to bind below 1024); else it fetches a pinned
+                    official Caddy release into <EGPT_HOME>/bin (SHA-512 checked). It writes
+                    <EGPT_HOME>/state/Caddyfile (https://<domain> → the limb's bind:port, admin off,
+                    certificates in <EGPT_HOME>/state/caddy) and runs it, restarted with backoff,
+                    its lines in the node log as [caddy], stopped with the spine. Certificates by
+                    ACME TLS-ALPN-01 on port alone: no :80, no DNS credentials, but <domain> must
+                    resolve here and reach port as the internet's 443, and this user must be allowed
+                    to listen on it (Linux below 1024: CAP_NET_BIND_SERVICE or
+                    net.ipv4.ip_unprivileged_port_start). email: the ACME account's, optional.
+                    A change applies at restart (limbs).
   `,
 
   beeper: `

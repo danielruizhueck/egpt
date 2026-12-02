@@ -108,7 +108,8 @@ export async function createBeeperBridgePort(opts = {}, { start = startBeeperBri
   // this closure just binds this node's bridge-signature layer.
   // plainOf: a public being's sends are unstamped. visibleOnly: the limb says its surface takes no
   // invisible characters (Telegram), so this one wrap adds no structural frame (persona-wrap.mjs).
-  const wrapPersona = makeWrapPersona({ bridgeSignatureOpen, bridgeSignatureClose, nodeName, plainOf: opts.plainOf, visibleOnly: real.visibleOnly === true });
+  // bare: the limb shows the speaking being itself (the app), so every send is the core alone.
+  const wrapPersona = makeWrapPersona({ bridgeSignatureOpen, bridgeSignatureClose, nodeName, plainOf: opts.plainOf, visibleOnly: real.visibleOnly === true, bare: real.bare === true });
 
   return {
     onMessage(cb) { onMsg = cb; },
@@ -122,7 +123,8 @@ export async function createBeeperBridgePort(opts = {}, { start = startBeeperBri
       // wrapPersona brackets EVERY send with the bridge (+ agent) layers — the persona reply's
       // non-streamed §7 fallback, a plain/auto post, a system line. Only the persona STAMP needs
       // a bodyEmoji/label; the node signature does not (a mesh envelope is the one exception).
-      return real.send(wrapPersona(opts, text), { chatId: chat, replyToMessageID: opts.replyTo ?? null });
+      // `work`: a background status as data (sender.post), for a transport that keeps it apart (the app).
+      return real.send(wrapPersona(opts, text), { chatId: chat, persona: opts.persona, replyToMessageID: opts.replyTo ?? null, ...(opts.work ? { work: opts.work } : {}) });
     },
 
     // THE WRAP ITSELF, HANDED OUT (operator 2026-09-05, "if an receives 'e hi' if Rodz is present
@@ -264,7 +266,7 @@ export async function createBeeperBridgePort(opts = {}, { start = startBeeperBri
     // every other outbound (C13, 2026-07-26 — both used to stamp without wrapping).
     sendMedia(chat, filePath, opts = {}) {
       const caption = opts.caption != null ? wrapPersona(opts, opts.caption) : null;
-      return real.sendMedia?.(chat, filePath, { caption, replyTo: opts.replyTo ?? null });
+      return real.sendMedia?.(chat, filePath, { caption, persona: opts.persona, replyTo: opts.replyTo ?? null });
     },
     editOwn(chat, msgId, text, opts = {}) { return real.editMessage?.(chat, msgId, wrapPersona(opts, text)); },
     wasSentByUs(chat, msgId) { return real.wasSentByUs?.(chat, msgId); },
