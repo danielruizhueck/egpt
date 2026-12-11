@@ -15,16 +15,16 @@
 // imported directly.
 import { recordMemberStat, isoFromMs, LOBBY_SLUG } from '../conversations-state.mjs';
 import { Room } from '../room-core.mjs';
-import { transcriptAppend, replyLine } from '../transcript-log.mjs';
+import { transcriptAppend, replyLine, datedEntries, SYSTEM_SPEAKER } from '../transcript-log.mjs';
 import { renderFrontMatter } from '../transcript-meta.mjs';
 import { isLiveStreamFrame, liveFrameRecord, streamRecord, dayBoundary, formatDispatchLine, limbAction } from '../dispatch-line.mjs';
 import { makeSerialByKey } from '../serial-by-key.mjs';
-import { appendFile as fsAppendFile, mkdir as fsMkdir } from 'node:fs/promises';
+import { appendFile as fsAppendFile, mkdir as fsMkdir, readFile as fsReadFile, stat as fsStat } from 'node:fs/promises';
 import { existsSync as fsExistsSync } from 'node:fs';
 
 export function createTranscript({
   contacts,                              // the shared contact-resolver (createContacts) — chatId → slug + rename self-heal
-  labelOf = (being) => String(being ?? ''),   // THE being→display-name resolver (boot.mjs labelOf: the agents-registry `name:`, else the map key), injected — the SAME function createSender and createReplyActions already take, so the record and the chat call an agent by one name. Default identity (tests) = the key
+  labelOf: labelOfBeing = (being) => String(being ?? ''),   // THE being→display-name resolver (boot.mjs labelOf: the agents-registry `name:`, else the map key), injected — the SAME function createSender and createReplyActions already take, so the record and the chat call an agent by one name. Default identity (tests) = the key
   timeZone = null,                       // the node's config default_time_zone (boot-resolved via the heartbeat loader's resolveTimeZone) — the zone the reply line's HH:MM renders in. null → UTC, unchanged
   io = {},                               // { appendFile, mkdir, existsSync } — real by default
   now = () => new Date(),
@@ -40,13 +40,20 @@ export function createTranscript({
   currentRoomOf = () => null,
   // (ev) => what the conversation this inbound would CREATE starts with ({ agents, … }; boot: the stranger rule), or null.
   seedOf = () => null,
+  // Each record as it lands (boot: the app's doors): { path, entry } — the entry as written, no front matter or day mark — or,
+  // for a being's own stream, { path, being (its label), streaming (the text so far) }. Never awaited; a throw is logged.
+  onRecord = () => {},
 } = {}) {
   if (typeof contacts?.resolve !== 'function') {
     throw new Error('createTranscript: contacts (createContacts) is required');
   }
+  // The node's own lines are recorded as 'system', which no agent is (boot's labelOf renders it '').
+  const labelOf = (being) => (being === SYSTEM_SPEAKER ? SYSTEM_SPEAKER : labelOfBeing(being));
   const appendFile = io.appendFile ?? fsAppendFile;
   const mkdir = io.mkdir ?? fsMkdir;
   const existsSync = io.existsSync ?? fsExistsSync;
+  const readFile = io.readFile ?? fsReadFile;
+  const statFile = io.stat ?? fsStat;
   // THE AGENT NAME IS THE IDENTIFIER (operator 2026-08-28: "the only agent named egpt lives in
   // kg. in do there is don"). The label is labelOf(being) and nothing else — not the `agents:`
   // MAP KEY (DOLLY's persona is keyed `egpt` but is `name: don`, so the record used to name an
@@ -157,6 +164,25 @@ export function createTranscript({
   // this existed, and what a restart costs is one unmarked midnight.
   const lastDay = new Map();
 
+  // A SCOPED BEING'S ROOM (scope agent/<name>): one thread over many chats, so its own room's
+  // transcript.md records every line a turn was handed and every reply; the chats' own files stay
+  // as they are. 'seen' per file holds the keys of the entries already in it (chat + message id,
+  // else the entry's text), so a line fed as a prompt and later again as accum lands once. A roll
+  // (rollTranscript) leaves a header-only file, which reads here as the file shrinking: the set
+  // starts over with it.
+  const roomSeen = new Map();   // path -> { seen: Set<key>, size }
+  const ROOM_SEED_BYTES = 256 * 1024;
+  async function roomState(fpath) {
+    let size = 0; try { size = (await statFile(fpath)).size; } catch { /* no file yet */ }
+    let st = roomSeen.get(fpath);
+    if (st && size >= st.size) return st;
+    st = { seen: new Set(), size };
+    if (size) { try { for (const e of datedEntries(String(await readFile(fpath, 'utf8')).slice(-ROOM_SEED_BYTES))) st.seen.add(e.key); } catch { /* unreadable: start empty */ } }
+    roomSeen.set(fpath, st);
+    return st;
+  }
+  const record = (r) => { try { onRecord(r); } catch (e) { onLog(`onRecord ${r.path}: ${e?.message ?? e}`); } };
+
   // The boundary block to prepend to an entry, or ''. NEVER on a file that does not exist yet:
   // renderFrontMatter's `---` block must start at byte 0 or stripFrontMatter stops recognising
   // it, and a brand-new file has no previous day to differ from anyway.
@@ -185,7 +211,7 @@ export function createTranscript({
   // (`🤝 don …`), and this node cannot honestly label them — the frames arrive as INBOUND
   // edits on a shared account, so ev.senderName is the account, not the being. An unlabelled
   // block is the honest form; nothing is invented.
-  async function appendStream(ev, inc, { being }) {
+  async function appendStream(ev, inc, { being, after = null }) {
     try {
       const t = await target(ev);
       if (!t) return false;
@@ -205,6 +231,7 @@ export function createTranscript({
         openBlocks.add(fpath);
       }
       await appendFile(fpath, head + inc, 'utf8');
+      if (being && after != null) record({ path: fpath, being: labelOf(being), streaming: after });
       return true;
     } catch (e) { onLog(`stream ${ev?.surface}/${ev?.chatId}: ${e?.message ?? e}`); return false; }
   }
@@ -248,7 +275,7 @@ export function createTranscript({
       if (!ev?.chatId) return Promise.resolve(false);
       const bytes = streamRecord(before, after);
       if (!bytes) return Promise.resolve(false);
-      return onFile(ev, () => appendStream(ev, bytes, { being }));
+      return onFile(ev, () => appendStream(ev, bytes, { being, after }));
     },
 
     /**
@@ -286,8 +313,44 @@ export function createTranscript({
           name: ev.chatName, surface: t.surface, slug: t.slug, chatId: t.chatId,
         });
         await appendFile(fpath, dayMark(fpath, now()) + entry, 'utf8');
+        record({ path: fpath, entry: line });
         return true;
       } catch (e) { onLog(`limb ${ev?.surface}/${ev?.chatId}: ${e?.message ?? e}`); return false; } });
+    },
+
+    /**
+     * A SCOPED BEING'S ROOM TRANSCRIPT (scope: { surface, chatId } of the pin, e.g. agent/wren).
+     * One call per turn: lines are the transcript blocks the turn was handed (accumulated context,
+     * then the prompt line), reply the being's answer. Same file chain, front matter and line shapes
+     * as log(); an entry already in the room's file is not written again, and each is marked with the
+     * day it was said, not the day it was handed over. A chat that IS the room writes its own file.
+     */
+    logRoom(ev, scope, { lines = [], reply = null } = {}) {
+      if (!['agent', 'room'].includes(scope?.surface) || !scope.chatId || (scope.surface === ev?.surface && scope.chatId === ev?.chatId)) return Promise.resolve(false);
+      return inOrder(scope.surface + '\0' + scope.chatId, async () => { try {
+        const room = Room.forChat(scope.surface, scope.chatId);
+        const fpath = room.transcriptPath;
+        await mkdir(room.baseDir(), { recursive: true });
+        await closeBlock(fpath);
+        const st = await roomState(fpath);
+        const meta = { name: scope.chatId, surface: scope.surface, slug: scope.chatId, chatId: scope.chatId };
+        for (const e of datedEntries(lines.join('\n\n'), { at: now().getTime(), timeZone })) {
+          if (st.seen.has(e.key)) continue;
+          st.seen.add(e.key);
+          await appendFile(fpath, dayMark(fpath, e.ts) + transcriptAppend({ existing: existsSync(fpath), body: e.text, ...meta }), 'utf8');
+        }
+        if (reply) {
+          const text = typeof reply === 'string' ? reply : reply.text;
+          const being = (typeof reply === 'object' && reply.being) || null;
+          const surfaced = typeof reply === 'object' ? reply.surfaced !== false : true;
+          const line = replyLine({ being: labelOf(being), body: text, surfaced, now: now(), timeZone, ...lineContext(ev) });
+          const head = existsSync(fpath) ? '' : renderFrontMatter({ name: meta.name, surface: meta.surface, slug: meta.slug, chat_id: meta.chatId });
+          await appendFile(fpath, head + dayMark(fpath, now()) + line + '\n\n', 'utf8');
+          for (const e of datedEntries(line)) st.seen.add(e.key);
+        }
+        try { st.size = (await statFile(fpath)).size; } catch { /* a fake without stat: the next call re-seeds */ }
+        return true;
+      } catch (e) { onLog('room transcript ' + scope.surface + '/' + scope.chatId + ': ' + (e?.message ?? e)); return false; } });
     },
 
     /**
@@ -355,6 +418,7 @@ export function createTranscript({
           // so the boundary and the line under it must answer to the same clock — a backlog
           // replay is the case that makes the difference visible.
           await appendFile(fpath, dayMark(fpath, ev.ts) + entry, 'utf8');
+          record({ path: fpath, entry: String(ev.line ?? ev.body).trim() });
         } else {
           const text = typeof reply === 'string' ? reply : reply.text;
           const being = (typeof reply === 'object' && reply.being) || null;
@@ -364,8 +428,9 @@ export function createTranscript({
           // spine records the reply BEFORE delivering it (record-first is durability), so at
           // this point the surface has not assigned an id. Absent → the tag is omitted.
           const msgId = (typeof reply === 'object' ? reply.msgId : null) ?? null;
-          const entry = replyLine({ being: labelOf(being), body: text, surfaced, msgId, now: now(), timeZone, ...lineContext(ev) }) + '\n\n';
-          await appendFile(fpath, dayMark(fpath, now()) + entry, 'utf8');
+          const line = replyLine({ being: labelOf(being), body: text, surfaced, msgId, now: now(), timeZone, ...lineContext(ev) });
+          await appendFile(fpath, dayMark(fpath, now()) + line + '\n\n', 'utf8');
+          record({ path: fpath, entry: line });
         }
         return true;
       } catch (e) { onLog(`transcript ${ev?.surface}/${ev?.chatId}: ${e?.message ?? e}`); return false; } });

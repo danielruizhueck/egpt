@@ -40,7 +40,7 @@ import { mentionStatus } from '../auto-mode.mjs';
 import { stripInvisible } from '../invisible.mjs';
 import { createBrowser, checkUser, LEVELS, RESERVED_USER, SUPPORT } from './http-ayde.mjs';
 import { createSecretsPage } from './http-secrets.mjs';
-import { json, readBody, sinceOf, startServer, createRetries, createPanels, ID_RE, PING_MS } from './limb-panel.mjs';
+import { json, readBody, sinceOf, startServer, createRetries, createPanels, windowWait, ID_RE, PING_MS } from './limb-panel.mjs';
 
 export const HTTP_PREFIX = 'http:';
 export const SUPPORT_MODE = 'accum';   // the mode a support line is gated by (owner 2026-11-09); the visitor's lines keep the conversation's
@@ -264,6 +264,7 @@ export async function startHttpBridge({
   aydeRoot = null,            // EGPT_HOME
   aydeUsers = () => null,     // () → secrets/ayde.users' text, or null; asked on each request
   aydeRegistry = async () => null,   // () → the conversations registry (conversations.yaml): ayde.scope's chat ids → folders; asked on each request
+  secretChatFolder = async () => null,   // ({ surface, chatId }) → a chat's group folder (boot), where its secrets are kept
   secretSessions = null,      // createSecretSessions (http-secrets.mjs), the one /<handle> secret opens sessions in: the secrets page under <ayde.path>/secret/<token>/; null: no page
   onSecret = () => {},        // ({ name, action, who, kind }) after each save or rename of a secret (the audit line; never the value)
   onIncoming,
@@ -299,7 +300,7 @@ export async function startHttpBridge({
   const sessions = new Map(), chats = new Map();
   const sessionsPath = stateDir ? join(stateDir, SESSIONS_FILE) : null;
   const messagesDir = stateDir ? join(stateDir, MESSAGES_DIR) : null;
-  const view = (m) => ({ id: m.id, from: m.from, text: m.text, done: m.done, seq: m.seq, ...(m.by ? { by: m.by } : {}) });
+  const view = (m) => ({ id: m.id, from: m.from, text: m.text, done: m.done, seq: m.seq, ...(m.by ? { by: m.by } : {}), ...(m.answers?.length ? { answers: m.answers } : {}) });
   const panels = createPanels({ dir: messagesDir, now, log, view });
   const { readLog, saveLog, append, nextTick } = panels;
   const live = (s, n = now()) => !!s && n - s.lastAt < (clients.get(s.client)?.idleMs ?? 0);
@@ -368,6 +369,8 @@ export async function startHttpBridge({
     if (!key) { log(`${c.name}: a signed visitor refused — no key for this client`); return { status: 503, error: 'identity unavailable' }; }
     const r = verifyIdentity(token, key, now(), c.required);
     if (r.why) { log(`${c.name}: an ${r.why} identity refused`); return { status: 401, error: `identity ${r.why}` }; }
+    // the signed token as the host page sent it, for before_line only: not enumerable, so no claim list, title, log or JSON carries it
+    Object.defineProperty(r.identity, 'token', { value: String(token), enumerable: false });
     return r;
   };
   const refuse = (c, res, idn, cors) => json(res, idn.status, { error: idn.error, ...(idn.status === 401 ? { message: c.identityText } : {}) }, cors);
@@ -404,7 +407,7 @@ export async function startHttpBridge({
     });
     return view(m);
   };
-  const secretsPage = secretBase ? createSecretsPage({ home, sessions: secretSessions, base: secretBase, json, readBody, audit: onSecret, now, log }) : null;
+  const secretsPage = secretBase ? createSecretsPage({ home, sessions: secretSessions, chatFolder: secretChatFolder, base: secretBase, json, readBody, audit: onSecret, now, log }) : null;
   const deliver = (body, from) => {
     try { return Promise.resolve(onIncoming?.(body, from)).catch((e) => log(`onIncoming threw — ${e?.message ?? e}`)); }
     catch (e) { log(`onIncoming threw — ${e?.message ?? e}`); }
@@ -413,12 +416,11 @@ export async function startHttpBridge({
   const opened = new Map();   // `<client> <address>` → when it opened new sessions, within the window
   const turns = new Map();    // `<client> <who>` → its lines' times within the hour (rate.turns_per_identity_per_hour)
   const posted = createRetries();   // `<client> <id>`: a retried POST gets the first one's answer
-  // The identity's turns within the hour (pruned); each visitor line counts.
-  const spentOf = (k, n) => (turns.get(k) ?? []).filter((t) => n - t < HOUR_MS);
   // Seconds until this session may post again (its window pruned), or 0.
   const rateWait = (c, s, n) => {
-    s.posts = s.posts.filter((t) => n - t < c.rateMs);
-    return s.posts.length >= c.rateMessages ? Math.ceil((s.posts[0] + c.rateMs - n) / 1000) : 0;
+    const w = windowWait(s.posts, c.rateMessages, c.rateMs, n);
+    s.posts = w.kept;
+    return w.wait;
   };
   // The panel's settled lines so far, for a team topic seated after them: their count, then the last few.
   const recapOf = (c, chat, { header = true } = {}) => {
@@ -476,9 +478,9 @@ export async function startHttpBridge({
     if (again) return answer(res, again, cors);
     const n = now();
     const budget = lined && c.identityTurns && who ? `${c.name} ${who}` : null;
-    const spent = budget ? spentOf(budget, n) : [];
-    if (budget && spent.length >= c.identityTurns) {
-      const wait = Math.ceil((spent[0] + HOUR_MS - n) / 1000);
+    // The identity's turns within the hour; each visitor line counts.
+    const { kept: spent, wait } = budget ? windowWait(turns.get(budget) ?? [], c.identityTurns, HOUR_MS, n) : { kept: [], wait: 0 };
+    if (wait) {
       log(`${c.name}: a line refused — ${c.identityTurns} already from one identity in 60 min`);
       return json(res, 429, { error: 'too many messages from this identity', retry_after_s: wait }, { ...cors, 'Retry-After': String(wait) });
     }

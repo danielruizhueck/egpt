@@ -25,9 +25,13 @@ import { HTTP_STRINGS } from '../src/bridges/http.mjs';
 
 // A test ends on its last reply; the chatbox limb's stop then settles once that is in state/http-messages.
 let stopHttp = null;
+let stopApp = null;
+let idleApp = null;
 afterEach(async () => {
+  await idleApp?.();
   await stopHttp?.();
-  stopHttp = null;
+  await stopApp?.();
+  stopHttp = null; stopApp = null; idleApp = null;
   await fs.rm(ROOMS_FILE, { force: true });
   await fs.rm(join(_HOME, 'state'), { recursive: true, force: true });
   await fs.rm(join(_HOME, 'conversations'), { recursive: true, force: true });   // a surviving folder is never re-written: each test starts on none
@@ -154,6 +158,10 @@ async function bootTeam(client = { team_group: GROUP, team_name: 'Equipo Contoso
     log: { line: (s) => lines.push(s) },
   });
   stopHttp = () => app.httpPort.stop();
+  const stopOnce = app.stop; let stopping = null;
+  app.stop = () => (stopping ??= Promise.resolve(stopOnce()));
+  stopApp = () => app.stop();
+  idleApp = () => vi.waitFor(() => expect(app.turnsIdle()).toBe(true), { timeout: 10000 });
   await vi.waitFor(() => expect(api.of('getUpdates').length).toBeGreaterThan(0));
   const url = `http://127.0.0.1:${port}/chat/contoso/`;
   const post = (body) => fetch(`${url}messages`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
@@ -924,7 +932,9 @@ if (mode === 'sleep') setInterval(() => {}, 1000);
     const stdin = JSON.parse(one.stdin);
     expect(stdin).toMatchObject({ folder: folderOf(n), client: 'contoso', claims: expect.objectContaining(JP) });
     expect(stdin.chat_id).toMatch(/^http:contoso-/);
-    expect(Object.keys(stdin).sort()).toEqual(['chat_id', 'claims', 'client', 'folder']);
+    expect(Object.keys(stdin).sort()).toEqual(['chat_id', 'claims', 'client', 'folder', 'identity_token']);
+    expect(stdin.identity_token).toBe(identity);   // the signed token, on stdin only (never argv, never a log line)
+    expect(n.lines.join('\n')).not.toContain(identity.split('.')[1]);
     expect(n.lines.join('\n')).not.toMatch(/before_line/);
     n.app.stop();
   });

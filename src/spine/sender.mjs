@@ -298,7 +298,9 @@ export const RETAINED_SEAM = '\n\n— ↓ reply —\n\n';
  * lives. A THUNK, so the no-mouth path never reads a message list. Shared by /react, /reply, /edit
  * and the voice attach.
  */
-export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onLog = () => {} } = {}) {
+// onReacted({ chatId, msgId, being, emoji, remove, account }): each reaction react() placed or took off, on the line's
+// own id; account: 'here' (the holder's) or the mouth's connection (an app door shows it, app-door.mjs).
+export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onReacted = null, onLog = () => {} } = {}) {
   return (being, chatId = null) => {
     const out = {
       bridge: bridgeOf ? (bridgeOf(being, chatId) ?? bridge) : bridge,
@@ -325,7 +327,12 @@ export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onLog 
         // it is his own, so none is placed (taking one off still works: a stale 🎧 from before).
         // The /react limb says it as a quoted line instead. A limb's chat with no reactions (chatbox, console): quietly.
         if (!out.reacts() && !remove) { if (out.bridge?.reactsAsBeing?.(chatId) == null) onLog(`${what} ${being}/${chatId}: no mouth account on this node — no ${emoji} placed`); return false; }
-        if (here) return remove ? out.bridge.unreact?.(chatId, msgId, emoji) : out.bridge.react?.(chatId, msgId, emoji);
+        const landed = (account) => (ok) => {
+          if (ok && onReacted) { try { onReacted({ chatId, msgId, being, emoji, remove, account }); } catch (e) { onLog(`${what} ${being}/${chatId}: onReacted — ${e?.message ?? e}`); } }
+          return ok;
+        };
+        const onHolder = async () => landed('here')(await (remove ? out.bridge.unreact?.(chatId, msgId, emoji) : out.bridge.react?.(chatId, msgId, emoji)));
+        if (here) return onHolder();
         const says = out.route();
         const mouthChat = says ? await says : null;
         // A being reacts ONLY through its mouth (operator 2026-10-18): where the mouth is a different
@@ -336,7 +343,7 @@ export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onLog 
           onLog(`${what} ${being}/${chatId}: the mouth has no room in this chat — no ${emoji} from either account`);
           return false;
         }
-        if (!mouthChat) return remove ? out.bridge.unreact?.(chatId, msgId, emoji) : out.bridge.react?.(chatId, msgId, emoji);
+        if (!mouthChat) return onHolder();
         // The mouth's own refusals are logged by name where they happen; this line says what it cost.
         const who = mouthChat.connection ? `'${mouthChat.connection}'` : 'the peer';
         // A TEMPORARY mark must come back off from the account that placed it, and a peer spine's link
@@ -353,7 +360,7 @@ export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onLog 
         if (remove) onLog(r?.ok ? `${what} ${being}/${chatId}: ${who} took the ${emoji} off its own copy (its chat ${r.chatId})` : `${what} ${being}/${chatId}: ${who} could not take the ${emoji} off its own copy (${r?.reason ?? 'no answer'}${r?.detail ? `: ${r.detail}` : ''})`);
         else if (r?.ok) onLog(`${what} ${being}/${chatId}: ${who} is saying this reply and placed the ${emoji} on its own copy (its chat ${r.chatId})`);
         else onLog(`${what} ${being}/${chatId}: ${who} is saying this reply but could not place the ${emoji} (${r?.reason ?? 'no answer'}${r?.detail ? `: ${r.detail}` : ''}) — no reaction from this account either, it is not the one answering`);
-        return r?.ok === true;
+        return landed(mouthChat.connection ?? 'peer')(r?.ok === true);
       },
       // The reactions the account react() would use shows on the message, its own only (the bridge's
       // ownReactions, 2026-11-25): their keys, or null when they cannot be read (no such read, a peer link).
@@ -367,14 +374,14 @@ export function makeOutbound({ bridge, bridgeOf = null, peerMouth = null, onLog 
       },
       // Does a local mouth on another account hold its own copy of the message `keyOf` names, within
       // `wait` (the train's handover, 2026-11-04)? false: none, or no such mouth.
-      async mouthHas(keyOf, wait = null, what = 'react') {
+      async mouthHas(keyOf, wait = null, what = 'react', quiet = false) {
         const says = out.route();
         const mouthChat = says ? await says : null;
         if (!mouthChat?.bridge || !peerMouth?.quote) return false;
         let r = null;
-        try { r = await peerMouth.quote(mouthChat, { ...(await keyOf()), ...(wait ? { wait } : {}) }); }
+        try { r = await peerMouth.quote(mouthChat, { ...(await keyOf()), ...(wait != null ? { wait } : {}) }); }
         catch (e) { r = { reason: 'threw', detail: e?.message ?? String(e) }; }
-        if (!r?.ok) onLog(`${what} ${being}/${chatId}: '${mouthChat.connection}' has no copy of its own (${r?.reason ?? 'no answer'}${r?.detail ? `: ${r.detail}` : ''}) — the mark stays on this account`);
+        if (!r?.ok && !quiet) onLog(`${what} ${being}/${chatId}: '${mouthChat.connection}' has no copy of its own (${r?.reason ?? 'no answer'}${r?.detail ? `: ${r.detail}` : ''}) — the mark stays on this account`);
         return r?.ok === true;
       },
       keyOf(msgId, what = 'reply', at = null) {
@@ -476,7 +483,7 @@ export function createSender({ bridge, bridgeOf = null, bodyEmojiOf = () => null
     // `hideSilence`: an 'on' turn — a partial that may still be its '…' silence is never shown (operator 2026-10-18).
     open(chatId, opts = {}) {
       if (typeof chatId === 'function') return later(chatId, opts);
-      let { being = null, replyTo = null, replyIn = undefined, replyKey = null, queued = false, queuedAhead = 0, auto = false, ambient = false, hideSilence = false, origin = null, status = null } = opts;
+      let { being = null, replyTo = null, replyIn = undefined, replyKey = null, queued = false, queuedAhead = 0, auto = false, ambient = false, whole = false, hideSilence = false, origin = null, status = null, answers = [] } = opts;
       const { bridge: bridgeForThisBeing, route: peerRoute, keyOf } = outbound(being, chatId);
       // ROUTED-TARGET FALLBACK (never a silent drop): a send the sending account can't place on the
       // routed room (a super/alias room it isn't a member of → resolveChatId null → DROPPED) re-sends
@@ -537,7 +544,7 @@ export function createSender({ bridge, bridgeOf = null, bodyEmojiOf = () => null
           get confirmedId() { return sendResult?.confirmedId ?? null; },
         };
       }
-      const tag = { ...stampOf(being), replyTo };   // the bridge enforces the persona stamp (emoji + label) + wraps the layers from these; `persona` names the being in the invisible frame (persona-wrap.mjs)
+      const tag = { ...stampOf(being), replyTo, ...(answers.length ? { answers: [...answers] } : {}) };   // the bridge enforces the persona stamp (emoji + label) + wraps the layers from these; `persona` names the being in the invisible frame (persona-wrap.mjs)
       // WHOSE STAMP A PEER-SAID REPLY CARRIES: THIS node's, the BRAIN's (operator 2026-09-05, "if
       // an receives 'e hi' if Rodz is present let him reply as the king"). A routed reply used to
       // cross the wire as bare text and be posted bare, because the mouth posts VERBATIM by
@@ -705,7 +712,9 @@ export function createSender({ bridge, bridgeOf = null, bodyEmojiOf = () => null
         // for a placeholder that was never queued.
         activate() { activated = true; if (queued) push(THINKING); },
         // ambient: open the train now (the being started working, or a human steered in). No-op otherwise.
-        begin() { if (!ended) start(); },
+        begin() { if (!ended && !whole) start(); },   // whole (the emoji train): opens on its first text only
+        // More lines this reply answers (a steered one the model took): on the reply's tag for a message not yet open, else on its message.
+        answers(ids) { tag.answers = [...new Set([...(tag.answers ?? []), ...ids])]; stream?.answers?.(ids); },
         // absorb() runs UNCONDITIONALLY, before the push. `stream?.update?.(`${absorb(t)} …`)`
         // reads as if it did, but optional chaining short-circuits the WHOLE call expression —
         // arguments included — so with no stream yet (a peer route being resolved, or a peer

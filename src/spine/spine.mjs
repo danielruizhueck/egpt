@@ -89,7 +89,7 @@ import { cleanForSpeech } from '../speech-clean.mjs';
  * @property {{id: string, kind: string}|null} fromMember  the ROSTER MEMBER this turn was re-entered from by the room relay — a brain member whose reply this is, or the invited group whose message this is, tunnelled into the room it joined; null on every genuine inbound
  * @property {string|null} fromNode   WHICH NODE's spine committed this text. null = UNSIGNED (a human, the ordinary case); '' = SIGNED BY A NODE WE CANNOT NAME; otherwise the node name. Read by the guard (isHumanTurn: OUR OWN output is not a human turn) and by the room relay. A signed line wakes only a being it explicitly addresses (@mention or a quote of its post), never by fall-through or mode (handleFast, operator 2026-10-18)
  * @property {{surface: string, chatId: string, chatName?: string}|null} origin  WHERE this message ACTUALLY ARRIVED, when a synthetic re-addressed it elsewhere (the room relay's wa-group tunnel). The address above is its IDENTITY (thread/warm process/queue/access_level); this is its PROVENANCE, read ONLY by the gates that ask "where did this arrive" (router.mjs's surface pin + fallback_handle roster question). null on every genuine inbound ⇒ those gates read ev itself
- * @property {string|null} via   'ingest' when the ingest box's `/to` typed it, 'app' when an app door did (the line's entry point renders as `.ingest`, `.app`); null on every other inbound
+ * @property {string|null} via   'ingest' when the ingest box's `/to` typed it (the line's entry point renders as `.ingest`); null on every other inbound
  * @property {boolean} recorded  ALREADY ON THE RECORD: a limb's stand-in for the echo its surface never delivers (Telegram: a bot never receives its own posts). The being's reply line is the record, so the ingestion point skips it; everything else runs as for any echo. false on every genuine inbound
  * @property {string} [line]    the formatted dispatch line every brain sees, built once here (C7.6e)
  * @property {any}    raw       the bridge's original `from` payload
@@ -120,9 +120,8 @@ const AMBIENT_OPEN_MS = 10_000;
 // A turn that never opens its ⏳ and posts its reply whole at finish: a quiet one, and every one with
 // the emoji train (dispatch.thinking_train, operator 2026-11-03).
 const whole = (d) => !!(d.quiet || d.emoji);
-// …except an emoji turn's first tool use opens it, as an ambient bubble turn's does (operator 2026-11-04). A bot's line is
-// not opened by a bare tool use. Any turn's first real text opens it, under the final reply's gate (operator 2026-11-11).
-const opensOnTool = (d) => !!d.emoji && (!d.quiet || !!d.unaddressed);
+// Such a turn opens on its first real text only, under the final reply's gate (operator 2026-11-11): no tool use, timer
+// or steer opens it, the train on the line is the liveness (operator 2026-12-04, reversing 2026-11-04).
 // Text that is still only a polite silence, or the start of one ('.', '..'), opens nothing: a silence stays unseen.
 const silentSoFar = (t) => isSilenceReply(t) || isSilenceReply(`${String(t ?? '').trim()}...`);
 
@@ -1462,7 +1461,7 @@ export function createSpine({
   // exist. Quoting from the START is also what removes the delete+repost churn for the common
   // case: E's /reply at the message it is answering is now GENUINELY redundant, so it strips
   // instead of tearing the placeholder down and posting a fresh quote in its place.
-  function openAndRunReply({ to, ev, d, turnKey, pinned = false, trigger = null, answer = null }) {
+  function openAndRunReply({ to, ev, d, turnKey, pinned = false, trigger = null, answer = null, answers = [] }) {
     // d.replyChatId: the chat's side group (gating.decide; a function when it is made only once the reply
     // has something to post) — the reply goes there, unquoted, and never falls back to ev's chat. The
     // transcript stays keyed to ev.
@@ -1475,7 +1474,7 @@ export function createSpine({
     // ambient in any mode and never opens before it ends: no timer, tool use or partial opens it (operator 2026-10-31).
     // So is every turn with the emoji train (2026-11-03).
     const ambient = whole(d) || (d.mode === 'on' && !humanTurn(ev));
-    const out = sender.open(at ?? ev.chatId, { being: to, replyTo, replyIn: null, replyKey: { msgKey: ev.msgHash, timestamp: ev.msgTs }, queued: ahead > 0, queuedAhead: ahead, auto: d.mode === 'auto', ambient, hideSilence: d.mode === 'on', origin: at ? null : ev.chatId });
+    const out = sender.open(at ?? ev.chatId, { being: to, replyTo, replyIn: null, replyKey: { msgKey: ev.msgHash, timestamp: ev.msgTs }, queued: ahead > 0, queuedAhead: ahead, auto: d.mode === 'auto', ambient, whole: !!d.emoji, hideSilence: d.mode === 'on', origin: at ? null : ev.chatId, answers });
     const marks = markOf(to, d, ev);
     return turnBy(turnKey, () => runReplyTurn({ to, ev, d, out, replyTo, turnKey, queued: ahead > 0, pinned, trigger, ambient, marks, answer }));
   }
@@ -1485,7 +1484,7 @@ export function createSpine({
   // reply goes elsewhere (side group), nor on a reaction: its msgId is the message reacted to.
   // …and whether this chat can carry it at all (turns.canMark: the mouth's room, or the being's own
   // account), the fact gating.decide sets `emoji` on. Not: the turn runs as bubble does.
-  const marksHere = (to, ev) => () => turns.canMark?.(to, ev) ?? false;
+  const marksHere = (to, ev) => () => (turns.canMarkNow ?? turns.canMark)?.(to, ev) ?? false;
   function markOf(to, d, ev) {
     if (d.replyChatId != null || ev.kind === 'reaction') return [];
     const m = !d.emoji ? (d.unaddressed ? turns.receipt?.(to, ev) : null)
@@ -1506,24 +1505,34 @@ export function createSpine({
   // `summaries` WITH a `reply` (ED, live 2026-10-30): that CLI's own turn on a finished task answered it,
   // and the answer reached no chat. It is no longer stopped — stopping it killed the being's other
   // background agents — so the being is handed its answer to send, as an adopted turn's is.
-  async function wakeOnBackground({ being, surface, chatId, summaries = [], reply = null, lost = null, why = null, line = null }) {
-    const restarted = reply != null && !summaries.length;
-    const what = restarted ? 'a reply written across a restart' : lost != null ? 'a turn cut off across a restart' : summaries.length ? summaries.join('; ') : 'a background task';
+  // `steered` (2026-12-03): lines handed to a live turn that ended without taking them (steerLiveTurn handed them over and
+  // does not queue them). The CLI answered them in a turn of its own (`reply`), or never ran them (no reply): either way
+  // each is answered exactly once, through this same path.
+  async function wakeOnBackground({ being, surface, chatId, summaries = [], reply = null, lost = null, why = null, line = null, steered = [] }) {
+    const own = summaries.length || steered.length;     // the CLI's own turn answered it (or should have)
+    const restarted = reply != null && !own;
+    const aSteer = 'a message sent while you were answering';
+    const what = steered.length && !summaries.length ? aSteer : restarted ? 'a reply written across a restart' : lost != null ? 'a turn cut off across a restart' : summaries.length ? summaries.join('; ') : 'a background task';
     // That CLI's own answer is a bare polite silence ('…', live 2026-10-30): there is nothing to send, so
     // no turn is spent sending it — answered, the status left to its pulse as after any finished wake.
-    if (summaries.length && reply != null && isDeliberateSilence(reply)) { note(`wake ${being}/${chatId}: ${what} — its own turn answered it with silence — not woken`); return true; }
+    if (own && reply != null && isDeliberateSilence(reply)) { note(`wake ${being}/${chatId}: ${what} — its own turn answered it with silence — not woken`); return true; }
     // THE CLI'S OWN ANSWER IS SENT AS IT IS, through the reply path below (`answer`), to the chat the task
     // ran in — the being is not asked to type it again (live 2026-11-20, every time: the first answer was
     // discarded and only the re-prompt's resend reached the chat). The re-prompt stays as the fallback.
-    const direct = summaries.length && reply != null && line == null;
-    line ??= restarted
-      ? `[egpt] Your last reply was written while the bridge restarted and never reached the chat. It was:\n\n${reply}\n\nSend it to the chat now.`
+    const direct = own && reply != null && line == null;
+    line ??= steered.length && reply == null
+      ? `${aSteer[0].toUpperCase()}${aSteer.slice(1)} was never taken by the model (the turn ended first), so it is still unanswered:\n\n${steered.join('\n\n')}\n\nAnswer it now.`
+      : restarted
+      ? `Your last reply was written while the bridge restarted and never reached the chat. It was:\n\n${reply}\n\nSend it to the chat now.`
       : lost != null
-        ? `[egpt] The bridge restarted while you were answering, and that process ended before you replied (${why}) — nothing reached the chat. The message was:\n\n${lost}\n\nAnswer it now.`
+        ? `The bridge restarted while you were answering, and that process ended before you replied (${why}) — nothing reached the chat. The message was:\n\n${lost}\n\nAnswer it now.`
         : reply != null
-          ? `[egpt] A background task you started has finished: ${what}. You answered its notification, but that answer never reached the chat. It was:\n\n${reply}\n\nSend it to the chat now.`
-          : `[egpt] A background task you started has finished: ${what}. Verify its result and report to the chat.`;
-    const ev = { ...(await identity.spineEvent(surface, chatId)), body: line, line, cause: 'background' };   // cause: agent stats' system bucket
+          ? `A background task you started has finished: ${what}. You answered its notification, but that answer never reached the chat. It was:\n\n${reply}\n\nSend it to the chat now.`
+          : `A background task you started has finished: ${what}. Verify its result and report to the chat.`;
+    // The notice is egpt's line in the chat, in the transcript's own shape (operator 2026-12-09: every line has a speaker).
+    const at = await identity.spineEvent(surface, chatId);
+    const said = (body) => ({ body, line: replyLine({ being: 'egpt', body, now: new Date(clock.now()), timeZone, chatName: at.chatName, node: at.node, surface: at.surface }) });
+    const ev = { ...at, ...said(line), cause: 'background' };   // cause: agent stats' system bucket
     const where = `${being}/${chatId}`;
     if (stopSwitch?.present()) { note(`wake ${where}: STOP file present — not woken`); return false; }
     const channel = guard ? guardChannel(ev) : null;
@@ -1532,13 +1541,15 @@ export function createSpine({
     if (!d.mayReply) { note(`wake ${where}: mode ${d.mode} — not woken`); return false; }
     if (guard) await guardCountNonHuman(ev, channel, true);
     const { key: turnKey, pinned } = await turns.keyOf(being, ev);
+    const answers = turns.steeredIds?.(being, chatId, steered) ?? [];   // the steered lines this answer is for, said to the chat's limb
     note(`wake ${where}: ${what}`);
     if (direct) {
-      const sent = await openAndRunReply({ to: being, ev: { ...ev, body: `[egpt] A background task you started has finished: ${what}.`, line: `[egpt] A background task you started has finished: ${what}.` }, d, turnKey, pinned, answer: reply });
+      const notice = steered.length && !summaries.length ? `${aSteer[0].toUpperCase()}${aSteer.slice(1)} was answered on its own.` : `A background task you started has finished: ${what}.`;
+      const sent = await openAndRunReply({ to: being, ev: { ...ev, ...said(notice) }, d, turnKey, pinned, answer: reply, answers });
       if (sent) return true;
       note(`wake ${where}: FALLBACK — the CLI's own answer to ${what} was not delivered (see the turn note above); the being is asked to send it`);
     }
-    return openAndRunReply({ to: being, ev, d, turnKey, pinned });
+    return openAndRunReply({ to: being, ev, d, turnKey, pinned, answers });
   }
   // The being's own thread continuing — gated as a reply to it, so mute/off/paused still hold.
   const WAKE_MENTION = { replyToBot: true };
@@ -1680,6 +1691,8 @@ export function createSpine({
       // already be the addressing-handle-stripped trigger, and comparing to it would hand the
       // brain the untouched `ev` and put the handle straight back into the prompt.
       const promptEv = line === (ev.line ?? ev.body) ? ev : { ...ev, line };
+      // A pinned being's room records what this turn is handed: the accumulated context, then the prompt line.
+      if (pinned) await transcript.logRoom?.(ev, pinned, { lines: [...(recent?.blocks ?? []), ev.line ?? ev.body] });
       // STREAM THE PROSE ONLY (operator 2026-07-15). The raw partial used to go straight to
       // the chat, so E's action tokens RENDERED live — the operator watched `/reply #<id> …`
       // appear and then vanish once the completed text was parsed below. partialProse applies
@@ -1702,19 +1715,17 @@ export function createSpine({
       // Fire-and-forget — a token delta must not wait on fs; logStream serializes.
       let streamed = '', working = false;
       const prose = (partial) => (actions?.partialProse ? actions.partialProse(partial, ev, { quotedId: replyTo, being: to }) : partial);
-      const show = (partial) => out.update(prose(partial));
-      // The emoji train's first tool use or first text: the bubble, with the text so far, replaces the mark.
+      const show = (partial) => { if (!d.silent) out.update(prose(partial)); };
+      // The first text of a whole turn: the bubble, with the text so far, replaces the mark.
       const open = (partial) => {
         working = true;
         for (const m of marks) m.off(true);            // off for every turn on the line
         show(partial);
-        return out.begin?.();
       };
       const onPartial = (partial, use) => {
         if (use?.tool) {
           if (!whole(d)) return out.begin?.();         // the being used a tool: an ambient turn opens its train
-          if (working || !opensOnTool(d)) return;
-          return open(partial);
+          return;
         }
         const raw = typeof partial === 'string' ? partial : (partial?.text ?? '');
         transcript.logStream?.(ev, streamed, raw, { being: to });
@@ -1724,7 +1735,7 @@ export function createSpine({
         return show(partial);
       };
       for (const m of marks) m.started();              // 🤔: the line goes to the model now
-      const reply = answer != null ? { text: answer } : await runTurnWithTimeout(to, ev, promptEv, onPartial);   // `answer`: already written (a CLI's own turn on a finished task) — delivered, no model call
+      const reply = answer != null ? { text: answer, being: to } : await runTurnWithTimeout(to, ev, promptEv, onPartial);   // `answer`: already written (a CLI's own turn on a finished task) — delivered, no model call
       answered = true;
       const rawText = reply?.text ?? '';
       const surfaced = gating.surfaces(d, rawText, { failed: isBrainFailureResult(reply) });
@@ -1732,7 +1743,7 @@ export function createSpine({
       // text; the brainpool self-heals only overflow/dead-session, not this): do NOT deliver it as
       // a reply. Blank it so the placeholder resolves to the no-reply marker, and record the raw
       // failure UNsurfaced (the record is never lost).
-      const turnFailed = surfaced && isBrainFailureResult(reply);
+      const turnFailed = !d.silent && surfaced && isBrainFailureResult(reply);
       // Emitted actions (E's LIMBS, ROADMAP §3). Parse own-line action commands out of the
       // reply — but only a reply that WOULD surface acts (a withheld/context reply doesn't
       // emit limbs), and never a failed turn. The STRIPPED prose is delivered; the
@@ -1740,7 +1751,8 @@ export function createSpine({
       // `quotedId`: the message THIS reply is itself posted as a quote of — the honest premise
       // for the /reply redundancy guard (a /reply at what we already quote is the rogue twin).
       const parsed = (actions?.parse && surfaced && !turnFailed) ? actions.parse(rawText, ev, { quotedId: replyTo, being: to }) : null;
-      const proseText = parsed ? parsed.prose : rawText;
+      if (d.silent && parsed) { const bans = parsed.run.filter((x) => x.type === 'ban'); for (const x of parsed.run) if (x.type !== 'ban') note(`silent ${to}/${ev.chatId}: /${x.type} refused — a silent being only bans`); parsed.run = bans; }
+      const proseText = d.silent ? '' : parsed ? parsed.prose : rawText;   // a silent being's words go nowhere; only its limbs act
       const hadActions = !!parsed && (parsed.run.length + parsed.stripped.length) > 0;
       // Action-only: the reply is nothing but action lines AND at least one of them RUNS.
       // The limb is then the response, and the sender says so (commandMark) instead of
@@ -1761,11 +1773,13 @@ export function createSpine({
       const responded = deliverable || actionOnly;   // E answered — with prose and/or a limb
       // Observability (operator: "diagnose WHY it was empty"): a turn that was meant to
       // surface but has nothing to deliver (and did nothing) is noted — the silent swallow is loud.
-      if (surfaced && !responded) note(`brain ${to}/${ev.chatId}: no deliverable text (${turnFailed ? `failed, ${reply.failReason ?? 'no reason'}: ${rawText.slice(0, 80)}` : 'empty'}) — placeholder resolved with no-reply marker`);
+      if (d.silent && isBrainFailureResult(reply)) note(`silent ${to}/${ev.chatId}: turn failed (${reply.failReason ?? 'no reason'}) — nothing posted`);
+      else if (surfaced && !responded && !d.silent) note(`brain ${to}/${ev.chatId}: no deliverable text (${turnFailed ? `failed, ${reply.failReason ?? 'no reason'}: ${rawText.slice(0, 80)}` : 'empty'}) — placeholder resolved with no-reply marker`);
       // RECORD FIRST (durable) — reply.text is RAW (action lines kept). ALWAYS the reply
       // alone: the message itself went on the record at ingestion, so however many agents
       // answer it, each appends exactly one reply line under the one inbound line.
       await transcript.log(ev, { ...reply, surfaced: responded });
+      if (pinned) await transcript.logRoom?.(ev, pinned, { reply: { ...reply, surfaced: responded } });
       // The cycle line renders through the SAME formatter the record does (replyLine →
       // formatDispatchLine), carrying ev's own chat + surface tag, so the accumulated prompt
       // reads as one timeline in one shape — and so bodyForMessageId, which runs over the
@@ -1788,7 +1802,7 @@ export function createSpine({
       // it landed under a seam beneath prose the human had already read. The verbs go down, the
       // sender says it is processing them, and the transcript records what each one did below.
       await out.finish(turnFailed ? { text: '', failed: true, error: rawText, failReason: reply.failReason } : { ...reply, text: proseText }, {
-        surface: actionOnly ? false : surfaced,
+        surface: d.silent || actionOnly ? false : surfaced,
         commands: actionOnly ? parsed.run.map((a) => a.type) : null,
         // verbose_thinking, resolved once by brainpool's resolveConv and carried out on the reply
         // (brainpool.mjs `verbose`). Gates the limb-only commandMark in the sender: ON → the legible
@@ -1868,7 +1882,7 @@ export function createSpine({
       // been logged at arrival but was invisible to the flag this branch checked).
       // The brain threw or timed out: the one failure line, naming it (operator 2026-11-04). A fault delivering the reply: ❌.
       const why = e?.message ?? String(e);
-      try { await (answered ? out.fail?.(e) : out.finish({ text: '', failed: true, error: why, failReason: why })); } catch { /* best effort */ }
+      if (!d.silent) { try { await (answered ? out.fail?.(e) : out.finish({ text: '', failed: true, error: why, failReason: why })); } catch { /* best effort */ } }
       note(`turn ${to}/${ev.chatId}: ${e?.message ?? e}`);
       return false;
     } finally { if (opening) clearTimeoutFn(opening); for (const m of marks) m.off(); dropTrain(turnKey); turns.clearLive(turnKey); liveness.turnEnded(live); }

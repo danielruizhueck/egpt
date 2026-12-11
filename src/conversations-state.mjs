@@ -521,6 +521,15 @@ function serializeStatsWrite(key, task) {
   _statsWriteChains.set(key, next.catch(() => {}));  // a rejection must not poison the chain
   return next;
 }
+// Settles once every stats write queued so far has landed (a shutdown awaits it before the profile goes).
+export async function statsSettled() {
+  for (;;) {
+    const pending = [..._statsWriteChains.values()];
+    await Promise.all(pending);
+    const now = [..._statsWriteChains.values()];
+    if (now.length === pending.length && now.every((p, i) => p === pending[i])) return;
+  }
+}
 
 // mutateState(writeState, task): serializes conversations.yaml's read-modify-write
 // critical sections so two concurrent first-turn-style mutations (contacts.resolve's
@@ -1274,6 +1283,9 @@ export function getBeing(state, surface, jid, being) {
     // sandbox_pin (operator 2026-10-27): this being's own pool account here, plus standing paths in
     // the allowed_paths shape. src/spine/sandbox-pins.mjs.
     sandboxPin:         b?.sandbox_pin        ?? null,
+    // box_as (operator 2026-12-08): the conversation folder whose identity this being's box takes on.
+    // null = off. src/spine/box-as.mjs.
+    boxAs:              b?.box_as             ?? null,
     // IS AN IDENTITY RE-FEED ARMED for this being's RUNNING thread (operator 2026-09-10,
     // `/agents refresh <handle>`). Read by brainpool.mjs's turn(): an armed RESUMED thread
     // re-wraps with the identity feed on its next turn and stamps identityInjectedAt back,

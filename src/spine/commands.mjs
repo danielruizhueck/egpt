@@ -215,7 +215,7 @@ const quoteLeadingCommand = (text) => String(text ?? '').replace(/^\/([a-z0-9_-]
 
 // The commands anyone in a chat may run (operator 2026-10-19): config.yaml public_commands, or the
 // chat's own conversations.yaml list, which replaces it. Everything else is the node's allowed users'.
-const PUBLIC_COMMANDS_DEFAULT = ['split', 'send', 'end', 'side'];
+const PUBLIC_COMMANDS_DEFAULT = ['split', 'send', 'end', 'side', 'secret'];
 // Bare /agents: a non-operator gets agentsPublic where public_commands lists agents.
 const AGENTS_BARE_CMD = /^\/agents\s*$/i;
 // /<handle> super <message> (operator 2026-11-04): a turn of the chat's superintendent, agents.super.
@@ -1084,11 +1084,11 @@ export function createCommands({
     if (migrateMatch) return await migrateCmd(ev, migrateMatch[1].trim());
 
     // /secret [name | confirm <code>] — the operator's secrets page: a link to a 15-minute session bound to this chat and
-    // to who asked (http-secrets.mjs); the page's one-time code, typed back here, activates it. Operator-only, in the command gate (isCommand) and here.
+    // to who asked (http-secrets.mjs); the page's one-time code, typed back here, activates it. Public by default (PUBLIC_COMMANDS_DEFAULT): the command gate (isCommand) decides; a public_commands without `secret` makes it operator-only.
     const secretMatch = /^\/secret\b[ \t]*(.*)$/i.exec(line);
     if (secretMatch) return await secretCmd(ev, secretMatch[1].trim());
 
-    // /pair [device], /devices [revoke <device>] — the app limb's pairing (app-devices.mjs). Operator-only.
+    // /pair [device], /pair guest <name>, /devices [revoke <device>] — the app limb's pairing (app-devices.mjs). Operator-only.
     const pairMatch = /^\/pair\b[ \t]*(.*)$/i.exec(line);
     if (pairMatch) return await pairCmd(ev, pairMatch[1].trim());
     const devicesMatch = /^\/devices\b[ \t]*(.*)$/i.exec(line);
@@ -1161,6 +1161,7 @@ export function createCommands({
 
   // Evict the idlest evictable Chrome (lowest lastUsedAt); profile dir persists → relaunch comes up
   // still-logged-in.
+  const dropChrome = (dir, e) => { try { chromeHost.kill(e.group); } catch {} _groups.delete(dir); };
   function evictIdlest() {
     let victim = null;
     for (const [dir, e] of _groups) {
@@ -1168,15 +1169,17 @@ export function createCommands({
       if (!victim || e.lastUsedAt < victim.e.lastUsedAt) victim = { dir, e };
     }
     if (!victim) return false;
-    try { chromeHost.kill(victim.e.group); } catch {}
-    _groups.delete(victim.dir);
+    dropChrome(victim.dir, victim.e);
     onChromeLog(`evicted group Chrome ${victim.dir} (pid ${victim.e.pid ?? '?'}) under memory pressure`);
     return true;
   }
 
   const track = (group, profileDir, { pid, channel }) => {
     const e = { group, channel, client: createCdpClient(createChannelTransport(channel)), pid, lastUsedAt: now(), busy: false };
+    const send = channel.send;   // any CDP request (a being's proxied call, a relay) is use
+    channel.send = (...a) => { e.lastUsedAt = now(); return send.apply(channel, a); };
     _groups.set(profileDir, e);
+    idleCloseSweeping();
     return e;
   };
   // A restarted spine joins the Chromes the daemon still holds, before any launch — never over one.
@@ -1420,6 +1423,36 @@ export function createCommands({
       _probeFailed.add(e.group);
       return now();
     }
+  }
+  // chrome.close_idle_minutes: a group Chrome (brain included; every consumer relaunches via ensureChrome) with no use for N minutes is killed like an eviction; the profile stays,
+  // the next use relaunches it. In use = a link open with recent input, or `keep`; a being's browser call stamps lastUsedAt.
+  const closeIdleMinutes = () => Math.max(0, Number(cfg()?.chrome?.close_idle_minutes) || 0);
+  let _closeSweep = null;
+  function closeIdleChromes() {
+    const mins = closeIdleMinutes();
+    if (!mins) return [];
+    const closed = [];
+    for (const [dir, e] of [..._groups]) {
+      if (!chromeAlive(e) || e.busy || _keep.has(e.group)) continue;
+      const linkOpen = hasScreens() && screenTunnel?.isOpen(e.group);
+      if (now() - (linkOpen ? activityOf(e) : e.lastUsedAt) < mins * 60_000) continue;
+      dropChrome(dir, e);
+      if (hasScreens()) {
+        try { screenTunnel?.close(e.group); browserScreens.close(e.group); } catch (err) { onChromeLog(`"${e.group}" screen did not close with its idle Chrome — ${err?.message ?? err}`); }
+      }
+      _linkChat.delete(e.group);
+      onChromeLog(`closed idle group Chrome ${dir} (pid ${e.pid ?? '?'}) after ${mins} min idle; it relaunches on next use`);
+      closed.push(e.group);
+    }
+    return closed;
+  }
+  function idleCloseSweeping() {
+    if (_closeSweep || !closeIdleMinutes()) return;
+    _closeSweep = setInterval(() => {
+      closeIdleChromes();
+      if (!closeIdleMinutes() || ![..._groups.values()].some(chromeAlive)) { clearInterval(_closeSweep); _closeSweep = null; }
+    }, IDLE_SWEEP_MS);
+    _closeSweep.unref?.();
   }
   const linked = () => [..._groups.values()].filter((e) => chromeAlive(e) && screenTunnel?.isOpen(e.group));
   function idleSweeping() {
@@ -4335,9 +4368,13 @@ export function createCommands({
   }
 
   // /secret [name] — the link to the secrets page (a session of 15 minutes: several saves), nothing secret in the reply.
-  // /secret confirm <code> — the page's one-time code, typed in THIS chat by the operator who asked for the link.
+  // /secret confirm <code> — the page's one-time code, typed in THIS chat by whoever asked for the link.
+  // /secret node [name] — operator only: the same page on the NODE's secrets (secrets/managed/) instead of the group's. Without `node`
+  // the page is the secrets of THIS chat's GROUP, kept in its conversation folder (<folder>/secrets/; a topic, a /split or a /join room
+  // is its group's folder): everyone who can run /secret here sees and edits them, nobody sees another group's. The scope is decided
+  // here from ev.chatId and isOperator(ev), stored in the session, and never taken from the browser.
   async function secretCmd(ev, rest) {
-    if (!isOperator(ev)) { await send?.(ev.chatId, '/secret is operator-only'); return 'not operator'; }
+    if (surfaceOf(ev) === 'http' && !isOperator(ev)) { await send?.(ev.chatId, '/secret is not available here'); return 'refused'; }   // never from a website chatbox, whatever public_commands says
     if (!secretLink) { await send?.(ev.chatId, 'the secrets page is not wired on this node'); return 'not configured'; }
     const operator = ev.senderId ?? '';
     const confirm = /^confirm\b[ \t]*(.*)$/i.exec(rest);
@@ -4346,31 +4383,54 @@ export function createCommands({
       await send?.(ev.chatId, r.ok ? 'secrets page confirmed: it is open in your browser now' : `secrets: ${r.error}`);
       return r.ok ? 'confirmed' : 'refused';
     }
-    if (rest && !SECRET_NAME_RE.test(rest)) { await send?.(ev.chatId, `usage: ${hintOf('secret [name]', ev)} · ${hintOf('secret confirm <code>', ev)} (a name: letters, digits, . _ -)`); return; }
+    const operatorHere = isOperator(ev);
+    const nodeScope = /^node(?:[ \t]+(.*))?$/i.exec(rest);
+    if (nodeScope) {
+      if (!operatorHere) { await send?.(ev.chatId, "the node's secrets are for the operator only"); return 'refused'; }
+      rest = (nodeScope[1] ?? '').trim();
+    }
+    if (rest && !SECRET_NAME_RE.test(rest)) { await send?.(ev.chatId, `usage: ${hintOf('secret [name]', ev)} · ${hintOf('secret node [name]', ev)} (operator: the node's secrets) · ${hintOf('secret confirm <code>', ev)} (a name: letters, digits, . _ -)`); return; }
+    if (!nodeScope) {   // the group's folder must exist (the page looks it up again on every request, by chat id)
+      const known = loadState ? getContact(await loadState(), surfaceOf(ev), ev.chatId)?.slug : null;
+      if (!known) { await send?.(ev.chatId, 'secrets: this chat has no conversation folder yet, so nowhere to keep its secrets'); return 'refused'; }
+    }
     const http = cfg().limbs?.http;
     let r;
     try {
-      r = await secretLink.open({ who: ev.senderName || ev.senderId || 'operator', operator, chatId: ev.chatId, name: rest, publicUrl: http?.public_url, path: String(http?.ayde?.path ?? '/ayde').replace(/^\/+|\/+$/g, '') });
+      r = await secretLink.open({ who: ev.senderName || ev.senderId || 'operator', operator, chatId: ev.chatId, surface: surfaceOf(ev), title: ev.chatName || null, isOperator: operatorHere, node: !!nodeScope, name: rest, publicUrl: http?.public_url, path: String(http?.ayde?.path ?? '/ayde').replace(/^\/+|\/+$/g, '') });
     } catch (e) { await send?.(ev.chatId, `secrets: no link: ${e?.message ?? e}`); return 'failed'; }
-    await send?.(ev.chatId, `secrets: ${r.url}\nvalid until ${new Date(r.expires).toISOString().slice(11, 16)} UTC (15 minutes, as many saves as you like). Open it, then type ${hintOf('secret confirm <the code on the page>', ev)} here; until then it accepts nothing. If the page says not found, someone else opened it first: ask again.`);
+    await send?.(ev.chatId, `secrets of ${nodeScope ? 'the node (operator only)' : 'this group'}: ${r.url}\nvalid until ${new Date(r.expires).toISOString().slice(11, 16)} UTC (15 minutes, as many saves as you like). Open it, then type ${hintOf('secret confirm <the code on the page>', ev)} here; until then it accepts nothing. If the page says not found, someone else opened it first: ask again.`);
     return 'link';
   }
 
   // /pair [device] — a one-time 8-digit code the app trades for its token (POST /app/pair); the token never shows here.
+  // /pair guest <name> — the code of a guest's device (API v1.0): that person, never under the operator's name.
   async function pairCmd(ev, rest) {
     if (!isOperator(ev)) { await send?.(ev.chatId, '/pair is operator-only'); return 'not operator'; }
     if (!appDevices) { await send?.(ev.chatId, 'the app limb is not wired on this node (limbs.app)'); return 'not configured'; }
-    const { code, until } = appDevices.issue(rest);
-    const url = appPublicUrl(cfg().limbs?.app);
-    await send?.(ev.chatId, `pairing code${rest ? ` for "${rest}"` : ''}: ${code}\nvalid once, until ${new Date(until).toISOString().slice(11, 16)} UTC (10 minutes)\nnode URL: ${url || '(limbs.app.public_url is not set)'}`);
+    const app = cfg().limbs?.app;
+    const guest = /^guest\b[ \t]*(.*)$/i.exec(rest)?.[1].trim();
+    const operatorName = String(app?.operator_name ?? '').trim() || 'operator';
+    const issued = guest == null ? appDevices.issue(rest) : guest && guest.toLowerCase() !== operatorName.toLowerCase() ? appDevices.issue(null, { guest }) : null;
+    if (!issued) { await send?.(ev.chatId, `usage: ${hintOf('pair guest <name>', ev)} — the person's name (letters or digits), not the operator's`); return 'usage'; }
+    const { code, until } = issued;
+    const who = issued.guest ? ` for guest ${issued.name} (${issued.guest}, role guest)` : rest ? ` for "${rest}"` : '';
+    const reach = issued.guest ? `\nit reaches a being whose allowed_users names ${issued.guest} or guest:*` : '';
+    await send?.(ev.chatId, `pairing code${who}: ${code}\nvalid once, until ${new Date(until).toISOString().slice(11, 16)} UTC (10 minutes)\nnode URL: ${appPublicUrl(app) || '(limbs.app.public_url is not set)'}${reach}`);
     return 'code';
   }
-  // /devices — the paired devices; /devices revoke <device> — its token stops working at once.
+  // /devices — the paired devices; /devices revoke <device> — its token stops working at once; revoke all — every device.
   async function devicesCmd(ev, rest) {
     if (!isOperator(ev)) { await send?.(ev.chatId, '/devices is operator-only'); return 'not operator'; }
     if (!appDevices) { await send?.(ev.chatId, 'the app limb is not wired on this node (limbs.app)'); return 'not configured'; }
     const revoke = /^revoke\b[ \t]*(.*)$/i.exec(rest);
-    if (rest && !revoke?.[1].trim()) { await send?.(ev.chatId, `usage: ${hintOf('devices', ev)} · ${hintOf('devices revoke <device>', ev)}`); return; }
+    if (rest && !revoke?.[1].trim()) { await send?.(ev.chatId, `usage: ${hintOf('devices', ev)} · ${hintOf('devices revoke <device>|all', ev)}`); return; }
+    if (revoke && revoke[1].trim().toLowerCase() === 'all') {
+      const names = appDevices.revokeAll();
+      const own = ev.appDevice && names.some((n) => n.toLowerCase() === String(ev.appDevice).toLowerCase());
+      await send?.(ev.chatId, names.length ? `revoked ${names.length}: ${names.join(', ')}${own ? ` — including this device (${ev.appDevice}); it must pair again` : ''}` : 'no paired devices');
+      return names.length ? 'revoked all' : 'no devices';
+    }
     if (revoke) {
       const name = revoke[1].trim();
       const ok = appDevices.revoke(name);
@@ -4380,7 +4440,7 @@ export function createCommands({
     const at = (iso) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
     const list = appDevices.list();
     await send?.(ev.chatId, list.length
-      ? `paired devices:\n${list.map((d) => `· ${d.device} — paired ${at(d.created)}, last seen ${at(d.last_seen)}`).join('\n')}`
+      ? `paired devices:\n${list.map((d) => `· ${d.device} — ${d.role}${d.person ? ` ${d.person}` : ''}, paired ${at(d.created)}, last seen ${at(d.last_seen)}`).join('\n')}`
       : `no paired devices — ${hintOf('pair [device]', ev)}`);
   }
 
@@ -4834,5 +4894,5 @@ export function createCommands({
   // above). `/e`/`/egpt` now carry no special meaning at all and fall through to the generic
   // catch-all like any other unrecognized token.
 
-  return { isCommand, commandOf, hintOf, run, currentRoomOf, startBrowser, chromeClientFor: ensureChrome, browserConversationOf, chatChromeOf, autoSideGroup, linkSideGroup, forkTopic, endConversation };
+  return { isCommand, commandOf, hintOf, run, currentRoomOf, startBrowser, chromeClientFor: ensureChrome, closeIdleChromes, browserConversationOf, chatChromeOf, autoSideGroup, linkSideGroup, forkTopic, endConversation };
 }

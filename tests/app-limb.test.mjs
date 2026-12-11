@@ -4,17 +4,22 @@
 // v0.4: the web UI's session cookie (auth, CSRF, revoke) and its files (confined, typed, ETag, CSP).
 // v0.5: the device-wide notification stream, GET /app/events. v0.6: background-work statuses as kind: "work", GET /app/work.
 // v0.7: the node's work and heartbeats, /app/node/*, an operator device's alone; {node_work} events on ?node_work=1 alone;
-// a failed upload.
+// a failed upload. v0.9: update channels; the operator's notes, /app/notes (files under notes/), {notes_changed} on ?notes=1.
+// v1.1: the phone, /app/phone/* (an operator device's alone): the notification mirror into app:phone; {phone_request} on ?phone=1.
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, copyFile, symlink, unlink } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readFile, readdir, copyFile, symlink, unlink, stat, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { startAppBridge, isAppChatId, APP_NOTE, MAX_FILE_BYTES, EVENTS_MAX } from '../src/bridges/app.mjs';
 import { createAppDevices } from '../src/bridges/app-devices.mjs';
+import { MAX_NOTE_BYTES } from '../src/bridges/app-notes.mjs';
+import { createAppPhone, MIRROR_BATCH_MAX } from '../src/bridges/app-phone.mjs';
+import * as YAML from 'yaml';
 import { createBeeperBridgePort } from '../src/bridges/beeper-port.mjs';
 import { createSender } from '../src/spine/sender.mjs';
+import { reactionEmoji } from '../src/dispatch-line.mjs';
 import { freeSafeHttpPort } from './free-safe-http-port.mjs';
 
 const live = [];
@@ -33,6 +38,7 @@ async function limb(extra = {}, { viaPort = false } = {}) {
     node: () => ({ name: 'kg', version: '0.2.0' }),
     status: async () => ({ node: 'kg', beings: [] }),
     beingOf, onChat: async (c) => { chats.push(c); },
+    beingsFor: async () => Object.values(BEINGS),
     onIncoming: (text, from) => got.push({ text, from }),
     onLog: (m) => lines.push(m),
     ...extra,
@@ -52,7 +58,13 @@ async function limb(extra = {}, { viaPort = false } = {}) {
     token = (await r.json()).token;
     return token;
   };
-  return { b, port, base, dir, devices, got, chats, lines, call, pair, setToken: (t) => { token = t; } };
+  // A guest's device (v1.0): /pair guest <name>'s code.
+  const pairGuest = async (name = 'Maria') => {
+    const r = await call('POST', 'pair', { code: devices.issue(null, { guest: name }).code, device: 'Pixel 7' });
+    token = (await r.json()).token;
+    return token;
+  };
+  return { b, port, base, dir, devices, got, chats, lines, call, pair, pairGuest, setToken: (t) => { token = t; } };
 }
 
 // Every `data:` event of an SSE response, as it arrives; ids: each one's `id:`.
@@ -679,21 +691,74 @@ describe('files (v0.2)', () => {
     // no longer offered: its id is not served
     expect((await L.call('GET', `files/${u.file_id}`)).status).toBe(404);
   });
+
+  it('GET /app/update?channel=: {stable, candidate} each served by its own file_id; flat latest.json is stable; no channel: stable', async () => {
+    const apk = await mkdtemp(join(tmpdir(), 'egpt-app-apk-'));
+    live.push(() => rm(apk, { recursive: true, force: true }));
+    const L = await filesLimb({ apkDir: apk });
+    const stable = randomBytes(1000), candidate = randomBytes(2000);
+    await writeFile(join(apk, 'egpt-android-0.6.0.apk'), stable);
+    await writeFile(join(apk, 'egpt-android-0.7.0.apk'), candidate);
+    const get = async (q = '') => { const r = await L.call('GET', `update${q}`); return [r.status, await r.json()]; };
+    // the flat shape: stable alone
+    await writeFile(join(apk, 'latest.json'), JSON.stringify({ versionName: '0.6.0', versionCode: 60, file: 'egpt-android-0.6.0.apk' }));
+    const [s0, flat] = await get();
+    expect([s0, flat]).toEqual([200, { versionName: '0.6.0', versionCode: 60, size: 1000, file_id: expect.any(String) }]);
+    expect(await get('?channel=stable')).toEqual([200, flat]);
+    expect((await get('?channel=candidate'))[0]).toBe(404);
+    // channels
+    await writeFile(join(apk, 'latest.json'), JSON.stringify({
+      stable: { versionName: '0.6.0', versionCode: 60, file: 'egpt-android-0.6.0.apk' },
+      candidate: { versionName: '0.7.0', versionCode: 70, file: 'egpt-android-0.7.0.apk' },
+    }));
+    expect(await get()).toEqual([200, flat]);
+    expect(await get('?channel=stable')).toEqual([200, flat]);
+    const [s1, cand] = await get('?channel=candidate');
+    expect([s1, cand]).toEqual([200, { versionName: '0.7.0', versionCode: 70, size: 2000, file_id: expect.any(String) }]);
+    expect(cand.file_id).not.toBe(flat.file_id);
+    for (const [u, bytes] of [[flat, stable], [cand, candidate]]) expect(Buffer.from(await (await L.call('GET', `files/${u.file_id}`)).arrayBuffer())).toEqual(bytes);
+    expect((await get('?channel=beta'))[0]).toBe(400);
+    // a channel absent, or broken, is a 404 for it alone
+    await writeFile(join(apk, 'latest.json'), JSON.stringify({ candidate: { versionName: '0.7.0', versionCode: 70, file: 'egpt-android-0.7.0.apk' } }));
+    expect((await get())[0]).toBe(404);
+    expect(await get('?channel=candidate')).toEqual([200, cand]);
+    expect((await L.call('GET', `files/${flat.file_id}`)).status).toBe(404);
+    await writeFile(join(apk, 'latest.json'), JSON.stringify({ stable: { versionName: '0.6.0', versionCode: 60, file: 'egpt-android-0.6.0.apk' }, candidate: { versionName: '0.7.0', file: '../x.apk' } }));
+    expect(await get()).toEqual([200, flat]);
+    expect((await get('?channel=candidate'))[0]).toBe(404);
+    expect((await L.call('GET', `files/${cand.file_id}`)).status).toBe(404);
+  });
 });
 
-describe('doors (v0.3)', () => {
-  // The host's side as boot keeps it: the conversations a being may open, and the doors made (doorOf reads them back).
+describe('doors (v0.3; v1.3: the app as a client of the chat)', () => {
+  // The host's side as boot keeps it: the conversations a being may open, the doors made (doorOf reads them back), each
+  // conversation's transcript (transcripts.read) and its records as they land (say: appended, then onRecord), and the
+  // posts a door makes in its chat (doorSend). A Telegram bot's chat takes no line.
+  const FAM = '/t/familia.md', TRABAJO = '/t/trabajo.md';
   function host() {
     const convs = { egpt: [{ conversation: 'whatsapp/grp@g.us', title: 'Familia', surface: 'whatsapp' }, { conversation: 'telegram/tg:7', title: 'Trabajo', surface: 'telegram' }] };
-    const doors = new Map(), asked = [];
+    const paths = { 'whatsapp/grp@g.us': FAM, 'telegram/tg:7': TRABAJO };
+    const doors = new Map(), asked = [], sent = [], files = new Map();
+    let recorded = () => {}, reacted = () => {};
+    const now = (c) => ({ ...c, to: c.conversation.split('/')[1], transcript: paths[c.conversation], readOnly: c.surface === 'telegram' ? 'a Telegram bot chat' : null });
     return {
-      doors, asked,
+      doors, asked, sent, files,
+      record: (r) => recorded(r),
+      react: (r) => reacted(r),
+      onReacted: (fn) => { reacted = fn; },
+      say: (path, entry) => { files.set(path, `${files.get(path) ?? ''}${entry}\n\n`); recorded({ path, entry }); },
       conversations: async (being) => convs[being] ?? [],
-      onDoor: async (d) => { asked.push(d); const at = (convs[d.being] ?? []).find((c) => c.conversation === d.conversation); if (at) doors.set(d.chatId, at); return at ?? null; },
-      doorOf: async (chatId) => doors.get(chatId) ?? null,
+      onDoor: async (d) => { asked.push(d); const at = (convs[d.being] ?? []).find((c) => c.conversation === d.conversation); if (at) doors.set(d.chatId, at); return at ? now(at) : null; },
+      doorOf: async (chatId) => (doors.has(chatId) ? now(doors.get(chatId)) : null),
+      transcripts: { read: async (path) => files.get(path) ?? null, onRecord: (fn) => { recorded = fn; } },
+      doorSend: async (p) => { sent.push(p); return { id: `s${sent.length}` }; },
+      operatorName: 'An',
     };
   }
   const DOOR = /^app:egpt\.[0-9a-f]{12}$/;
+  const quiet = () => new Promise((r) => setTimeout(r, 150));
+  const said = async (call, id) => (await (await call('GET', `chats/${encodeURIComponent(id)}/messages`)).json()).messages;
+  const brief = (m) => [m.from, m.text, ...(m.name ? [m.name] : []), ...(m.reactions ? [m.reactions.map((r) => `${r.emoji}${r.by}`).join(' ')] : []), ...(m.edited ? ['edited'] : [])];
 
   it('GET /app/conversations?being=<handle>: the host\'s list for that being; an unknown being or none is a 404', async () => {
     const h = host();
@@ -706,7 +771,7 @@ describe('doors (v0.3)', () => {
     expect((await call('POST', 'conversations', {})).status).toBe(405);
   });
 
-  it('POST /app/chats {being, conversation}: app:<being key>.<12 hex>, named <handle>.<conversation>, the same when asked again; GET /app/chats says its conversation', async () => {
+  it('POST /app/chats {being, conversation}: app:<being key>.<12 hex>, named <handle>.<conversation>, the same when asked again; GET /app/chats says its conversation, and why one takes no line', async () => {
     const h = host();
     const { call, pair, chats } = await limb(h);
     await pair();
@@ -715,7 +780,7 @@ describe('doors (v0.3)', () => {
     expect(await (await call('POST', 'chats', { being: 'egpt', conversation: 'whatsapp/grp@g.us' })).json()).toEqual(door);
     expect(h.asked).toEqual([{ chatId: door.id, being: 'egpt', conversation: 'whatsapp/grp@g.us' }, { chatId: door.id, being: 'egpt', conversation: 'whatsapp/grp@g.us' }]);
     const other = await (await call('POST', 'chats', { being: 'e', conversation: 'telegram/tg:7' })).json();
-    expect(other.id).toMatch(DOOR);
+    expect(other).toMatchObject({ id: expect.stringMatching(DOOR), read_only: 'a Telegram bot chat' });
     expect(other.id).not.toBe(door.id);
     expect(chats).toEqual([]);   // a door is no conversation of its own
     const nope = await call('POST', 'chats', { being: 'e', conversation: 'whatsapp/other@g.us' });
@@ -724,51 +789,121 @@ describe('doors (v0.3)', () => {
     await call('POST', 'chats', { being: 'e' });
     expect(await (await call('GET', 'chats')).json()).toEqual([
       { id: door.id, title: 'e.Familia', being: 'e', emoji: '🐶', last_ts: 0, conversation: 'whatsapp/grp@g.us' },
-      { id: other.id, title: 'e.Trabajo', being: 'e', emoji: '🐶', last_ts: 0, conversation: 'telegram/tg:7' },
+      { id: other.id, title: 'e.Trabajo', being: 'e', emoji: '🐶', last_ts: 0, conversation: 'telegram/tg:7', read_only: 'a Telegram bot chat' },
       { id: 'app:egpt', title: 'E', being: 'e', emoji: '🐶', last_ts: 0, conversation: null },
     ]);
   });
 
-  it('a line in a door enters as its conversation\'s: that surface, the door\'s name, arrived in the app, addressing the door\'s being alone; replies are the door\'s', async () => {
+  it('a door shows its chat as the transcript records it: the newest lines when made, each record after; not this node\'s own posts coming back, a stream block or a withheld reply; reactions and edits on the message they name; another file\'s records not', async () => {
     const h = host();
-    const { call, pair, got, b } = await limb(h, { viaPort: true });
+    h.files.set(FAM, [
+      'Maria@[Familia].wa (09:00) #m1: buenos días',
+      'E@[Familia].wa (09:01): hola Maria\n/react #m1 ☀️',
+      'Rodz@[Familia].wa (09:01) #m2: 🐶 E: hola Maria 🏰<kg>',
+      'E@[Familia].wa (09:02): (streaming) pensa',
+      'E@[Familia].wa (09:02): (not surfaced) nada',
+      '[ An@[Familia].wa (09:03): reacted 👍 to #m1 "buenos días" ]',
+      '[ E@[Familia].wa (09:03): reacted ☀️ to #m1 ]',
+      '[ Maria@[Familia].wa (09:04): edited #m1\n    - buenos días\n    + buenos días a todos ]',
+      '[ 2026-12-04 ]',
+      'An@[Familia].wa (09:05) #a1: qué tal',
+    ].join('\n\n') + '\n\n');
+    const { call, pair, got } = await limb(h);
     await pair();
     const { id } = await (await call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
-    await call('POST', 'chats', { being: 'e' });
-    const { message } = await (await call('POST', `chats/${encodeURIComponent(id)}/messages`, { text: 'hola familia' })).json();
-    await call('POST', 'chats/app%3Aegpt/messages', { text: 'hola' });
-    await vi.waitFor(() => expect(got).toHaveLength(2));
-    expect(got[0].text).toBe('hola familia');
-    expect(got[0].from).toMatchObject({
-      chatId: id, chatName: 'e.Familia', network: 'whatsapp', authorized: true, senderName: 'operator', replyToBot: true, replyToBeing: 'egpt', msgKey: message.id,
-      origin: { surface: 'app', chatId: id, chatName: 'e.Familia' }, lineMode: 'mention', via: 'app',
-    });
-    expect(got[1].from).toMatchObject({ chatId: 'app:egpt', network: 'app' });
-    expect(got[1].from).not.toHaveProperty('origin');
-    expect(got[1].from).not.toHaveProperty('lineMode');
-    expect(got[1].from).not.toHaveProperty('via');
-    const s = b.startStream(id, '⏳', { persona: 'egpt' });
-    await s.finish('hola desde la familia');
-    expect((await (await call('GET', `chats/${encodeURIComponent(id)}/messages`)).json()).messages.at(-1)).toMatchObject({ from: 'e', text: 'hola desde la familia', done: true });
-    expect((await (await call('GET', 'chats/app%3Aegpt/messages')).json()).messages.some((m) => /familia/.test(m.text))).toBe(false);
-    expect(b.getChatName(id)).toBe('e.Familia');
+    const seeded = await said(call, id);
+    expect(seeded.map(brief)).toEqual([['Maria', 'buenos días a todos', 'Maria', '👍An ☀️e', 'edited'], ['e', 'hola Maria'], ['operator', 'qué tal']]);
+    expect(seeded[1]).toMatchObject({ emoji: '🐶', done: true });
+    expect(seeded.every((m) => Number.isInteger(m.ts) && m.ts > 0)).toBe(true);
+
+    h.say(FAM, 'Pedro@[Familia].wa (09:06) #p1: llegué');
+    h.say(TRABAJO, 'Ana@[Trabajo].telegram (09:06) #t1: otro chat');
+    h.say(FAM, '[ Maria@[Familia].wa (09:07): reacted ❤️ to #p1 "llegué" ]');
+    await vi.waitFor(async () => expect((await said(call, id)).map(brief).slice(3)).toEqual([['Pedro', 'llegué', 'Pedro', '❤️Maria']]));
+    expect(got).toEqual([]);
   });
 
-  it('a door whose alias is gone is no chat: not listed, refused; opened again, its history is back', async () => {
+  it('a being\'s stream in a door: one message, written as it streams (its action lines held back), settled by the being\'s line, which /app/events says once; a withheld reply settles it as it stood, no notification; a seeded line none', async () => {
+    const h = host();
+    h.files.set(FAM, 'E@[Familia].wa (08:00): de antes\n\n');
+    const { call, pair, base } = await limb(h);
+    const token = await pair();
+    const { id } = await (await call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
+    const stream = sse(`${base}events`, { Authorization: `Bearer ${token}` });
+    await stream.until((_, s) => s.status === 200);
+    h.record({ path: FAM, being: 'E', streaming: 'pensando' });
+    await vi.waitFor(async () => expect((await said(call, id)).at(-1)).toMatchObject({ from: 'e', text: 'pensando', done: false }));
+    const first = (await said(call, id)).at(-1);
+    h.record({ path: FAM, being: 'E', streaming: 'pensando más\n/react #m1 👍' });
+    h.say(FAM, 'E@[Familia].wa (09:08): listo\n/react #m1 👍');
+    await vi.waitFor(async () => expect((await said(call, id)).at(-1)).toMatchObject({ id: first.id, from: 'e', text: 'listo', done: true }));
+    await stream.until((ev) => ev.length === 1);
+    expect(stream.events[0].message).toMatchObject({ id: first.id, text: 'listo' });
+
+    h.record({ path: FAM, being: 'Wren', streaming: 'algo' });
+    h.say(FAM, 'Wren@[Familia].wa (09:09): (not surfaced) algo');
+    await vi.waitFor(async () => expect((await said(call, id)).at(-1)).toMatchObject({ from: 'wren', text: 'algo', done: true }));
+    await quiet();
+    expect(stream.events).toHaveLength(1);
+    expect((await said(call, id)).map((m) => m.text)).toEqual(['de antes', 'listo', 'algo']);
+    await stream.close();
+  });
+
+  it('a line typed in a door is posted in its chat (doorSend), never handed to the spine; the chat\'s record of it is that message, once; a retry gets the first answer; a failed post is a 502 and nothing on the panel', async () => {
     const h = host();
     const { call, pair, got } = await limb(h);
     await pair();
     const { id } = await (await call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
-    const { message } = await (await call('POST', `chats/${encodeURIComponent(id)}/messages`, { text: 'antes' })).json();
+    const { message } = await (await call('POST', `chats/${encodeURIComponent(id)}/messages`, { text: 'hola familia', id: 'client-line-00001' })).json();
+    expect(message).toMatchObject({ from: 'operator', text: 'hola familia', done: true });
+    expect(await (await call('POST', `chats/${encodeURIComponent(id)}/messages`, { text: 'hola familia', id: 'client-line-00001' })).json()).toEqual({ message });
+    expect(h.sent).toEqual([{ chatId: id, text: 'hola familia', file: null }]);
+    h.say(FAM, 'An@[Familia].wa (09:10) #s1: hola familia');
+    h.say(FAM, 'Maria@[Familia].wa (09:10) #m9: hola!');
+    await vi.waitFor(async () => expect((await said(call, id)).map((m) => [m.id === message.id, ...brief(m)])).toEqual([[true, 'operator', 'hola familia'], [false, 'Maria', 'hola!', 'Maria']]));
+    expect(got).toEqual([]);
+
+    const L = await limb({ ...h, doorSend: async () => { throw new Error('beeper down'); } });
+    await L.pair();
+    const door = await (await L.call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
+    const before = await said(L.call, door.id);
+    const r = await L.call('POST', `chats/${encodeURIComponent(door.id)}/messages`, { text: 'no llega' });
+    expect(r.status).toBe(502);
+    expect(await r.json()).toEqual({ error: 'not posted: beeper down' });
+    expect(await said(L.call, door.id)).toEqual(before);
+  });
+
+  it('a door that cannot post says why: 403 {read_only: true} for a line and a file, nothing posted; it still shows its chat', async () => {
+    const h = host();
+    h.files.set(TRABAJO, 'Ana@[Trabajo].telegram (09:00) #t1: buen día\n\n');
+    const { call, pair, base } = await limb(h);
+    const token = await pair();
+    const door = await (await call('POST', 'chats', { being: 'e', conversation: 'telegram/tg:7' })).json();
+    const r = await call('POST', `chats/${encodeURIComponent(door.id)}/messages`, { text: 'hola' });
+    expect(r.status).toBe(403);
+    expect(await r.json()).toEqual({ error: 'a Telegram bot chat', read_only: true });
+    const up = await fetch(`${base}chats/${encodeURIComponent(door.id)}/files`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Filename': 'a.txt', 'X-Caption': '' }, body: 'x' });
+    expect(up.status).toBe(403);
+    expect(h.sent).toEqual([]);
+    expect((await said(call, door.id)).map(brief)).toEqual([['Ana', 'buen día', 'Ana']]);
+  });
+
+  it('a door whose alias is gone is no chat: not listed, refused; opened again, its chat is back', async () => {
+    const h = host();
+    const { call, pair } = await limb(h);
+    await pair();
+    const { id } = await (await call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
+    h.say(FAM, 'Maria@[Familia].wa (09:00) #m1: antes');
+    await vi.waitFor(async () => expect(await said(call, id)).toHaveLength(1));
     h.doors.clear();
     expect(await (await call('GET', 'chats')).json()).toEqual([]);
     for (const [m, p, body] of [['POST', 'messages', { text: 'x' }], ['GET', 'messages'], ['GET', 'events']]) expect((await call(m, `chats/${encodeURIComponent(id)}/${p}`, body)).status).toBe(404);
     await call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' });
-    expect((await (await call('GET', `chats/${encodeURIComponent(id)}/messages`)).json()).messages).toEqual([message]);
-    expect(got).toHaveLength(1);
+    expect((await said(call, id)).map(brief)).toEqual([['Maria', 'antes', 'Maria']]);
+    expect(h.sent).toEqual([]);
   });
 
-  it('a door and its history survive a restart, named by its conversation now', async () => {
+  it('a door is seeded anew from its transcript at a restart, named by its conversation now', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'egpt-app-door-restart-'));
     const devices = createAppDevices({ path: join(dir, 'app-devices.json') });
     const h = host();
@@ -778,34 +913,105 @@ describe('doors (v0.3)', () => {
       const start = async () => { const port = await freeSafeHttpPort(); return { b: await startAppBridge({ port, stateDir: dir, devices, beingOf, ...h }), url: `http://127.0.0.1:${port}/app/` }; };
       const one = await start();
       const { id } = await (await fetch(`${one.url}chats`, { method: 'POST', headers: auth, body: JSON.stringify({ being: 'e', conversation: 'whatsapp/grp@g.us' }) })).json();
-      const { message } = await (await fetch(`${one.url}chats/${encodeURIComponent(id)}/messages`, { method: 'POST', headers: auth, body: JSON.stringify({ text: 'antes' }) })).json();
+      h.say(FAM, 'Maria@[Familia].wa (09:00) #m1: antes');
       await one.b.stop();
+      h.files.set(FAM, `${h.files.get(FAM)}Maria@[Familia].wa (09:01) #m2: mientras tanto\n\n`);   // a record the first start never saw
       h.doors.set(id, { ...h.doors.get(id), title: 'Familia Pérez' });   // the group renamed meanwhile
       const two = await start();
-      expect(await (await fetch(`${two.url}chats`, { headers: auth })).json()).toEqual([{ id, title: 'e.Familia Pérez', being: 'e', emoji: '🐶', last_ts: message.ts, conversation: 'whatsapp/grp@g.us' }]);
-      expect((await (await fetch(`${two.url}chats/${encodeURIComponent(id)}/messages`, { headers: auth })).json()).messages).toEqual([message]);
+      const listed = await (await fetch(`${two.url}chats`, { headers: auth })).json();
+      expect(listed).toEqual([{ id, title: 'e.Familia Pérez', being: 'e', emoji: '🐶', last_ts: expect.any(Number), conversation: 'whatsapp/grp@g.us' }]);
+      const msgs = (await (await fetch(`${two.url}chats/${encodeURIComponent(id)}/messages`, { headers: auth })).json()).messages;
+      expect(msgs.map((m) => m.text)).toEqual(['antes', 'mientras tanto']);
       await two.b.stop();
     } finally { await devices.flush(); await rm(dir, { recursive: true, force: true }); }
   });
 
-  it('an upload in a door is saved through onMedia as its conversation\'s (that surface, the door\'s name), into the folder the host names', async () => {
+  it('a file in a door is posted through doorSend under its own name with its caption, dropped after; not saved, not handed to the spine; the chat\'s record of it gives the message its file', async () => {
     const h = host();
     const root = await mkdtemp(join(tmpdir(), 'egpt-app-door-files-'));
     live.push(() => rm(root, { recursive: true, force: true }));
     const shared = join(root, 'whatsapp', 'familia');
     await mkdir(join(shared, 'media'), { recursive: true });
-    const saves = [];
-    const onMedia = async (meta) => { saves.push(meta); const dest = join(shared, 'media', meta.fileName); await copyFile(meta.localPath, dest); return dest; };
-    const L = await limb({ ...h, folderOf: async (chatId) => (h.doors.has(chatId) ? shared : null), onMedia, mediaDir: join(root, 'uploads') });
+    const saves = [], posted = [];
+    const doorSend = async (p) => { posted.push({ ...p, name: p.file && p.file.split(/[\\/]/).pop(), bytes: p.file && await readFile(p.file, 'utf8') }); return h.doorSend(p); };
+    const L = await limb({ ...h, doorSend, folderOf: async (chatId) => (h.doors.has(chatId) ? shared : null), onMedia: async (meta) => { saves.push(meta); }, mediaDir: join(root, 'uploads') });
     const token = await L.pair();
     const { id } = await (await L.call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
     const r = await fetch(`${L.base}chats/${encodeURIComponent(id)}/files`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain', 'X-Filename': 'lista.txt', 'X-Caption': 'la%20lista' }, body: 'pan' });
+    expect(r.status).toBe(200);
     const { message } = await r.json();
-    await vi.waitFor(() => expect(L.got).toHaveLength(1));
-    expect(saves).toEqual([expect.objectContaining({ chatID: id, chatName: 'e.Familia', network: 'whatsapp', fileName: 'lista.txt' })]);
-    expect(L.got[0].text).toBe('la lista\n(document lista.txt) [saved: media/lista.txt]');
-    expect(L.got[0].from).toMatchObject({ chatId: id, network: 'whatsapp', lineMode: 'mention', via: 'app' });
-    expect(await (await L.call('GET', `files/${message.file.id}`)).text()).toBe('pan');
+    expect(message).toMatchObject({ from: 'operator', text: 'la lista', file: { name: 'lista.txt', size: 3, mime: 'text/plain', ready: false } });
+    expect(posted).toEqual([{ chatId: id, text: 'la lista', file: expect.any(String), name: 'lista.txt', bytes: 'pan' }]);
+    expect(await readdir(join(root, 'uploads'))).toEqual([]);
+    expect(saves).toEqual([]);
+    expect(L.got).toEqual([]);
+    await writeFile(join(shared, 'media', 'lista.txt'), 'pan');
+    h.say(FAM, 'An@[Familia].wa (09:11) #s1: la lista\n(document lista.txt) [saved: media/lista.txt]');
+    let m;
+    await vi.waitFor(async () => { m = (await said(L.call, id)).find((x) => x.id === message.id); expect(m.file.ready).toBe(true); });
+    expect(m).toMatchObject({ text: 'la lista', file: { name: 'lista.txt', size: 3 } });
+    expect(await (await L.call('GET', `files/${m.file.id}`)).text()).toBe('pan');
+  });
+
+  // REPRODUCE (kg 2026-12-04, the operator: "the emoji thinking train is not being shown"): the spine's marks and acks are
+  // placed on Beeper and never recorded, so a door that shows only the record never had them.
+  it("the spine's reactions on a door's line (onReacted): one per account, the last replaced, off when taken off; a line not recorded yet gets them when it is; the holder's mark coming back as the operator's is not shown as his", async () => {
+    const h = host();
+    h.files.set(FAM, 'Maria@[Familia].wa (09:00) #m1: buenos días\n\n');
+    const L = await limb(h);
+    await L.pair();
+    const { id } = await (await L.call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
+    const on = (o) => h.react({ chatId: 'grp@g.us', being: 'egpt', remove: false, ...o });
+    const chips = async (wid) => (await said(L.call, id)).find((m) => m.id === `w${wid}`)?.reactions?.map((r) => `${r.emoji}${r.by}`).join(' ') ?? null;
+    on({ msgId: 'm1', emoji: '👾', account: 'here' });
+    await vi.waitFor(async () => expect(await chips('m1')).toBe('👾e'));
+    h.say(FAM, '[ An@[Familia].wa (09:00): reacted 👾 to #m1 "buenos días" ]');   // its echo, recorded as his
+    on({ msgId: 'm1', emoji: '👾', account: 'secondary' });
+    on({ msgId: 'm1', emoji: '👾', account: 'here', remove: true });
+    await vi.waitFor(async () => expect(await chips('m1')).toBe('👾e'));
+    on({ msgId: 'm1', emoji: '🤔', account: 'secondary' });
+    await vi.waitFor(async () => expect(await chips('m1')).toBe('🤔e'));
+    on({ msgId: 'm1', emoji: '🤔', account: 'secondary', remove: true });
+    await vi.waitFor(async () => expect(await chips('m1')).toBe(''));
+    h.say(FAM, '[ An@[Familia].wa (09:01): reacted ❤️ to #m1 "buenos días" ]');   // his own
+    await vi.waitFor(async () => expect(await chips('m1')).toBe('❤️An'));
+    on({ msgId: 'm2', emoji: '✍️', account: 'secondary' });   // its line not recorded yet
+    on({ msgId: 'm2', emoji: '👍', account: 'secondary' });
+    on({ chatId: 'otro@g.us', msgId: 'm1', emoji: '🔥', account: 'secondary' });   // another chat's
+    h.say(FAM, 'An@[Familia].wa (09:02) #m2: y esto');
+    await vi.waitFor(async () => expect(await chips('m2')).toBe('👍e'));
+    expect(await chips('m1')).toBe('❤️An');
+  });
+
+  // REPRODUCE (the operator, 2026-12-04: "in Reencuentro I saw the transcript, not the audio"): a voice note is its arrival
+  // line and, later, its transcription answering it; the audio is in media/ under its id (media-save.mjs mediaFileName).
+  it('a voice note in a door: its saved audio, then its transcription on the same message (transcript: true); the audio served by its id; a door made later shows it the same', async () => {
+    const h = host();
+    const root = await mkdtemp(join(tmpdir(), 'egpt-app-door-voice-'));
+    live.push(() => rm(root, { recursive: true, force: true }));
+    const shared = join(root, 'whatsapp', 'familia');
+    await mkdir(join(shared, 'media'), { recursive: true });
+    await writeFile(join(shared, 'media', '20261203-205947-roger-audio-v1.ogg'), 'OggS voz');
+    const opts = { ...h, folderOf: async (chatId) => (h.doors.has(chatId) ? shared : null) };
+    const L = await limb(opts);
+    await L.pair();
+    const { id } = await (await L.call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
+    const roger = async () => (await said(L.call, id)).filter((x) => x.from === 'Roger');
+    h.say(FAM, 'Roger@[Familia].wa (12:52) #v1: (voice note, 35s — being transcribed…)');
+    await vi.waitFor(async () => expect((await roger())[0]?.file).toBeTruthy());
+    const [note] = await roger();
+    expect(note).toMatchObject({ id: 'wv1', name: 'Roger', text: '', file: { name: '20261203-205947-roger-audio-v1.ogg', mime: 'audio/ogg', ready: true } });
+    expect(note).not.toHaveProperty('transcript');
+    h.say(FAM, 'Roger@[Familia].wa (12:57): [re #v1] (voice transcription, 35s) Claro, eso fue lo que hizo.');
+    await vi.waitFor(async () => expect((await roger())[0].text).toBe('Claro, eso fue lo que hizo.'));
+    expect(await roger()).toEqual([expect.objectContaining({ id: 'wv1', transcript: true, file: note.file })]);
+    expect(await (await L.call('GET', `files/${note.file.id}`)).text()).toBe('OggS voz');
+
+    const L2 = await limb(opts);
+    await L2.pair();
+    const again = await (await L2.call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json();
+    const seeded = (await said(L2.call, again.id)).filter((x) => x.from === 'Roger');
+    expect(seeded).toEqual([expect.objectContaining({ text: 'Claro, eso fue lo que hizo.', transcript: true, file: expect.objectContaining({ mime: 'audio/ogg', ready: true }) })]);
   });
 });
 
@@ -849,7 +1055,7 @@ describe('web UI (v0.4)', () => {
 
   it('the cookie authenticates every /app/* call as its device: reads, SSE, writes, and the operator\'s line', async () => {
     const L = await uiLimb({ status: async () => ({ node: 'kg' }) }, { viaPort: true });
-    expect(await (await L.byCookie('GET', 'status')).json()).toEqual({ node: 'kg' });
+    expect(await (await L.byCookie('GET', 'status')).json()).toEqual({ node: 'kg', you: { name: 'operator', role: 'operator' } });
     expect((await (await L.byCookie('POST', 'chats', { being: 'e' }, W)).json()).id).toBe('app:egpt');
     expect(await (await L.byCookie('GET', 'chats')).json()).toEqual([expect.objectContaining({ id: 'app:egpt' })]);
     const stream = sse(`${L.base}chats/app%3Aegpt/events?since=0`, { Cookie: `egpt_app=${L.cookie}` });
@@ -989,7 +1195,7 @@ describe('web UI (v0.4)', () => {
       expect(r.headers.get('content-type')).toBe(name.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
       if (name.endsWith('.js')) todo.push(...[...(await r.text()).matchAll(/^import .* from '\.\/([^']+)';$/gm)].map((m) => m[1]));
     }
-    expect([...seen].sort()).toEqual(['api.js', 'app.css', 'app.js', 'chat.js', 'chats.js', 'composer.js', 'dom.js', 'markdown.js', 'quote.js', 'reader.js', 'status.js', 'viewer.js', 'work.js']);
+    expect([...seen].sort()).toEqual(['api.js', 'app.css', 'app.js', 'chat.js', 'chats.js', 'composer.js', 'dom.js', 'folder.js', 'markdown.js', 'quote.js', 'reader.js', 'status.js', 'viewer.js', 'work.js']);
   });
 
   it('only flat files of the UI folder: ../ (encoded or not), a folder, a dotfile, an unknown type, a link out are 404', async () => {
@@ -1368,14 +1574,14 @@ describe('the node (v0.7): its work and heartbeats, an operator device\'s alone'
     const n = node();
     const L = await limb(n.opts);
     const op = await L.pair('pixel');
-    const guest = await L.pair('tablet');
-    const roleOf = L.devices.roleOf;
-    L.devices.roleOf = (d) => (d === 'tablet' ? 'guest' : roleOf(d));
+    const guest = await L.pairGuest('Maria');
     for (const [m, p] of [['GET', 'node/work'], ['GET', 'node/heartbeats'], ['POST', 'node/heartbeats/b1/pause'], ['POST', 'node/heartbeats/b1/run'], ['GET', 'node/nope']]) {
       const r = await L.call(m, p);
       expect([r.status, await r.json()], `${m} ${p}`).toEqual([403, { error: 'operator devices only' }]);
     }
     expect(n.acts).toEqual([]);
+    await L.call('POST', 'chats', { being: 'e' });
+    L.setToken(op);
     await L.call('POST', 'chats', { being: 'e' });
     const theirs = sse(`${L.base}events?node_work=1`, { Authorization: `Bearer ${guest}` });
     const ours = sse(`${L.base}events?node_work=1`, { Authorization: `Bearer ${op}` });
@@ -1384,6 +1590,7 @@ describe('the node (v0.7): its work and heartbeats, an operator device\'s alone'
     await new Promise((r) => setTimeout(r, 50));
     n.change(ITEM);
     await L.b.send('hola', { chatId: 'app:egpt' });
+    await L.b.send('hola', { chatId: 'app:g.maria.egpt' });
     await ours.until((ev) => ev.length === 2);
     await theirs.until((ev) => ev.length === 1);
     expect(ours.events.map((e) => Object.keys(e).sort().join())).toEqual(['node_work', 'chat,cursor,message']);
@@ -1467,5 +1674,957 @@ describe('device events: the log', () => {
       `events: pixel opened (cursor ${top}, resume no)`,
       expect.stringMatching(/^events: pixel closed after \d+s, 0 sent$/),
     ]));
+  });
+});
+
+describe('notes (v0.9): markdown files on the node, an operator device\'s alone', () => {
+  const DAY = 86_400_000;
+  async function notesLimb(extra = {}) {
+    const notesDir = await mkdtemp(join(tmpdir(), 'egpt-app-notes-'));
+    live.push(() => rm(notesDir, { recursive: true, force: true }));
+    const L = await limb({ notesDir, ...extra });
+    const token = await L.pair('pixel');
+    const answer = async (r) => [r.status, await r.json()];
+    return {
+      ...L, notesDir, token,
+      fileOf: (id) => join(notesDir, `${id}.md`),
+      list: async (since = 0) => (await L.call('GET', `notes?since=${since}`)).json(),
+      put: async (id, body) => answer(await L.call('PUT', `notes/${id}`, body)),
+      del: async (id, body) => answer(await L.call('DELETE', `notes/${id}`, body)),
+    };
+  }
+  // A note file as another node (or the operator) leaves it: frontmatter + body, its mtime `mtime`.
+  async function place(path, fm, body, mtime) {
+    await writeFile(path, `---\n${Object.entries(fm).map(([k, v]) => `${k}: ${typeof v === 'string' ? JSON.stringify(v) : v}`).join('\n')}\n---\n${body}`);
+    if (mtime != null) await utimes(path, new Date(mtime), new Date(mtime));
+  }
+  const frontOf = async (path) => YAML.parse((await readFile(path, 'utf8')).split('\n---\n')[0].slice(4));
+
+  it('CRUD: PUT creates and updates, DELETE leaves a tombstone (body kept), PUT on it revives; each a plain file, mtime = updated', async () => {
+    const N = await notesLimb();
+    const [s1, { note: one }] = await N.put('note-0001', { body: '# Compras\n\nleche, pan', base_rev: 0 });
+    expect(s1).toBe(200);
+    expect(one).toEqual({ id: 'note-0001', created: expect.any(Number), updated: one.created, rev: 1, deleted: false, title: 'Compras', body: '# Compras\n\nleche, pan' });
+    const text = await readFile(N.fileOf('note-0001'), 'utf8');
+    expect(text).toBe(`---\nid: note-0001\ncreated: ${one.created}\nupdated: ${one.updated}\nrev: 1\ndeleted: false\ndevice: pixel\n---\n# Compras\n\nleche, pan`);
+    expect(Math.round((await stat(N.fileOf('note-0001'))).mtimeMs)).toBe(one.updated);
+    const [, { note: two }] = await N.put('note-0001', { body: '# Compras\n\nleche', base_rev: 1 });
+    expect(two).toMatchObject({ id: 'note-0001', created: one.created, rev: 2, deleted: false, body: '# Compras\n\nleche' });
+    expect(two.updated).toBeGreaterThan(one.updated);
+    const [s3, { note: gone }] = await N.del('note-0001', { base_rev: 2 });
+    expect([s3, gone]).toEqual([200, { ...two, updated: expect.any(Number), rev: 3, deleted: true }]);
+    expect(await frontOf(N.fileOf('note-0001'))).toMatchObject({ rev: 3, deleted: true, device: 'pixel' });
+    expect((await N.del('note-0001', { base_rev: 3 }))[1]).toEqual({ note: gone });   // again: the same tombstone
+    const { notes, now } = await N.list();
+    expect(notes).toEqual([gone]);
+    expect(now).toBeGreaterThanOrEqual(gone.updated);
+    expect((await N.put('note-0001', { body: 'de vuelta', base_rev: 3 }))[1].note).toMatchObject({ rev: 4, deleted: false, title: 'de vuelta' });
+    expect((await N.del('nonexistent-1', { base_rev: 0 }))[0]).toBe(404);
+    expect(await readdir(N.notesDir)).toEqual(['note-0001.md']);
+  });
+
+  it('outbox {node, chat, sent_ts} rides in the frontmatter; a PUT without it keeps it, outbox: null drops it', async () => {
+    const N = await notesLimb();
+    const outbox = { node: 'kg', chat: 'app:egpt', sent_ts: null };
+    expect((await N.put('outbox-01', { body: 'para e', base_rev: 0, outbox }))[1].note.outbox).toEqual(outbox);
+    expect(await frontOf(N.fileOf('outbox-01'))).toMatchObject({ outbox });
+    const sent = { ...outbox, sent_ts: 1234 };
+    expect((await N.put('outbox-01', { body: 'para e', base_rev: 1, outbox: sent }))[1].note.outbox).toEqual(sent);
+    expect((await N.put('outbox-01', { body: 'para e, otra vez', base_rev: 2 }))[1].note.outbox).toEqual(sent);
+    const [, { note }] = await N.put('outbox-01', { body: 'ya no', base_rev: 3, outbox: null });
+    expect(note).not.toHaveProperty('outbox');
+    expect(await frontOf(N.fileOf('outbox-01'))).not.toHaveProperty('outbox');
+  });
+
+  it('GET ?since=<now>: only what this node took in after it, a replica with an older `updated` too, as written', async () => {
+    const N = await notesLimb();
+    await N.put('note-aaaa', { body: 'a', base_rev: 0 });
+    const first = await N.list();
+    expect(first.notes.map((n) => n.id)).toEqual(['note-aaaa']);
+    expect((await N.list(first.now)).notes).toEqual([]);
+    await N.put('note-bbbb', { body: 'b', base_rev: 0 });
+    const second = await N.list(first.now);
+    expect(second.notes.map((n) => n.id)).toEqual(['note-bbbb']);
+    expect(second.now).toBeGreaterThan(first.now);
+    // a newer rev of note-aaaa lands from elsewhere, edited there before our last GET (mtime kept by tar)
+    const old = first.now - 60_000;
+    await place(N.fileOf('note-aaaa'), { id: 'note-aaaa', created: old - 1000, updated: old, rev: 4, deleted: false, device: 'tablet' }, 'a, desde nu', old);
+    const third = await N.list(second.now);
+    expect(third.notes).toEqual([{ id: 'note-aaaa', created: old - 1000, updated: old, rev: 4, deleted: false, title: 'a, desde nu', body: 'a, desde nu' }]);
+    expect(await frontOf(N.fileOf('note-aaaa'))).toMatchObject({ rev: 4, updated: old, device: 'tablet' });   // not rewritten
+    expect((await N.list(third.now)).notes).toEqual([]);
+  });
+
+  it('since survives a restart: a replica that landed while the node was down reaches the device; the rest does not repeat', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'egpt-app-state-'));
+    live.push(() => rm(stateDir, { recursive: true, force: true }));
+    const N = await notesLimb({ stateDir });
+    await N.put('note-aaaa', { body: 'a', base_rev: 0 });
+    await N.put('note-bbbb', { body: 'b', base_rev: 0 });
+    const { now } = await N.list();
+    await N.b.stop();
+    const old = now - 60_000;
+    await place(N.fileOf('note-bbbb'), { id: 'note-bbbb', created: old, updated: old, rev: 2, deleted: false, device: 'tablet' }, 'b, desde nu', old);
+    const M = await notesLimb({ stateDir, notesDir: N.notesDir });
+    expect((await M.list(now)).notes.map((n) => [n.id, n.rev, n.body])).toEqual([['note-bbbb', 2, 'b, desde nu']]);
+  });
+
+  it('base_rev not the note\'s rev: the incoming is kept as <id>-conflict-<device>-<ts>, conflict: true; the note stays; a retry of the same body is no conflict', async () => {
+    const N = await notesLimb();
+    await N.put('shared-01', { body: 'v1', base_rev: 0 });
+    await N.put('shared-01', { body: 'v2 desde el teléfono', base_rev: 1 });
+    expect((await N.put('shared-01', { body: 'v2 desde el teléfono', base_rev: 1 }))[1]).toEqual({ note: expect.objectContaining({ id: 'shared-01', rev: 2 }) });
+    N.setToken(await N.pair('Pixel 8a'));
+    const [status, r] = await N.put('shared-01', { body: 'v2 desde la tablet', base_rev: 1 });
+    expect(status).toBe(200);
+    expect(r.conflict).toBe(true);
+    expect(r.note).toMatchObject({ id: expect.stringMatching(/^shared-01-conflict-Pixel-8a-\d{13}$/), rev: 1, deleted: false, body: 'v2 desde la tablet' });
+    expect(r.note.id).toBe(`shared-01-conflict-Pixel-8a-${r.note.created}`);
+    const { notes } = await N.list();
+    expect(notes.map((n) => [n.id, n.rev, n.body]).sort()).toEqual([[r.note.id, 1, 'v2 desde la tablet'], ['shared-01', 2, 'v2 desde el teléfono']].sort());
+    expect(await frontOf(N.fileOf(r.note.id))).toMatchObject({ id: r.note.id, device: 'Pixel 8a', rev: 1 });
+    // a new note the node already holds (base_rev 0): a conflict too; a 64-char id keeps its copy at 64
+    expect((await N.put('shared-01', { body: 'otra', base_rev: 0 }))[1].conflict).toBe(true);
+    const long = 'x'.repeat(64);
+    await N.put(long, { body: 'uno', base_rev: 0 });
+    const [, c] = await N.put(long, { body: 'dos', base_rev: 0 });
+    expect(c.note.id).toMatch(/^x+-conflict-Pixel-8a-\d{13}$/);
+    expect(c.note.id).toHaveLength(64);
+    // DELETE on a rev it did not see: nothing deleted
+    expect((await N.del('shared-01', { base_rev: 1 }))[1]).toEqual({ note: expect.objectContaining({ id: 'shared-01', rev: 2, deleted: false }), conflict: true });
+    expect(await frontOf(N.fileOf('shared-01'))).toMatchObject({ rev: 2, deleted: false });
+  });
+
+  it('a tombstone is purged past 30 days, on load and on a read; a younger one stays', async () => {
+    const notesDir = await mkdtemp(join(tmpdir(), 'egpt-app-notes-'));
+    live.push(() => rm(notesDir, { recursive: true, force: true }));
+    const t = Date.now();
+    await place(join(notesDir, 'old-tomb.md'), { id: 'old-tomb', created: t - 40 * DAY, updated: t - 31 * DAY, rev: 3, deleted: true, device: 'pixel' }, 'x', t - 31 * DAY);
+    await place(join(notesDir, 'new-tomb.md'), { id: 'new-tomb', created: t - 40 * DAY, updated: t - 29 * DAY, rev: 3, deleted: true, device: 'pixel' }, 'y', t - 29 * DAY);
+    let clock = t;
+    const N = await notesLimb({ notesDir, now: () => clock });
+    expect(await readdir(notesDir)).toEqual(['new-tomb.md']);
+    expect(N.lines).toContain('notes: old-tomb: tombstone purged');
+    expect((await N.list()).notes.map((n) => [n.id, n.deleted, n.body])).toEqual([['new-tomb', true, 'y']]);
+    clock = t + 2 * DAY;
+    expect((await N.list()).notes).toEqual([]);
+    expect(await readdir(notesDir)).toEqual([]);
+  });
+
+  it('a file edited by hand (no rev bump), or made by hand, is noticed on the next read: next rev, updated now, device hand, written back', async () => {
+    const N = await notesLimb();
+    const [, { note }] = await N.put('hand-0001', { body: 'antes', base_rev: 0 });
+    const { now } = await N.list();
+    // the operator's editor: same frontmatter, new body, an extra key of their own
+    const text = await readFile(N.fileOf('hand-0001'), 'utf8');
+    await writeFile(N.fileOf('hand-0001'), text.replace('device: pixel\n', 'device: pixel\ntags: [casa]\n').replace(/antes$/, 'después, a mano'));
+    const { notes } = await N.list(now);
+    expect(notes).toEqual([{ ...note, rev: 2, updated: expect.any(Number), title: 'después, a mano', body: 'después, a mano' }]);
+    expect(notes[0].updated).toBeGreaterThan(now);
+    const fm = await frontOf(N.fileOf('hand-0001'));
+    expect(fm).toMatchObject({ id: 'hand-0001', rev: 2, device: 'hand', tags: ['casa'], updated: notes[0].updated });
+    expect(N.lines).toContain('notes: hand-0001.md changed by hand — rev 2');
+    // a file the node has never seen, its mtime past its updated (first sight: no record of it)
+    const t = Date.now();
+    await place(N.fileOf('hand-0002'), { id: 'hand-0002', created: t - 5000, updated: t - 5000, rev: 7, deleted: false, device: 'pixel' }, 'tocada', t);
+    // a plain markdown file, no frontmatter at all
+    await writeFile(N.fileOf('hand-0003'), '# Ideas\n\n- una');
+    // frontmatter that is no YAML: kept, in the body, under a fresh one
+    await writeFile(N.fileOf('hand-0004'), '---\nid: [roto\n---\ncuerpo');
+    const later = await N.list(notes[0].updated);
+    expect(later.notes.map((n) => [n.id, n.rev, n.title, n.body]).sort()).toEqual([
+      ['hand-0002', 8, 'tocada', 'tocada'], ['hand-0003', 1, 'Ideas', '# Ideas\n\n- una'], ['hand-0004', 1, '---', '---\nid: [roto\n---\ncuerpo'],
+    ]);
+    expect(await frontOf(N.fileOf('hand-0003'))).toMatchObject({ id: 'hand-0003', rev: 1, deleted: false, device: 'hand' });
+    expect((await readFile(N.fileOf('hand-0003'), 'utf8')).endsWith('\n---\n# Ideas\n\n- una')).toBe(true);
+    // then it is quiet: nothing new, nothing rewritten
+    expect((await N.list(later.now)).notes).toEqual([]);
+    // a PUT on the version it has not seen yet is a conflict, not an overwrite of the hand edit
+    await writeFile(N.fileOf('hand-0003'), (await readFile(N.fileOf('hand-0003'), 'utf8')).replace('- una', '- una\n- dos'));
+    expect((await N.put('hand-0003', { body: 'desde el teléfono', base_rev: 1 }))[1].conflict).toBe(true);
+    expect((await N.list(later.now)).notes.find((n) => n.id === 'hand-0003')).toMatchObject({ rev: 2, body: '# Ideas\n\n- una\n- dos' });
+  });
+
+  it('confinement: an id is 8-64 of [A-Za-z0-9_-] (else 400, nothing written); only <id>.md files are notes; size and shape refused', async () => {
+    const N = await notesLimb();
+    for (const id of ['short', 'x'.repeat(65), '..%2F..%2Fescaped', '%2E%2E%2Fescaped1', 'abc.defgh', 'abcdefgh%00', encodeURIComponent('abc defgh')]) {
+      expect((await N.put(id, { body: 'x', base_rev: 0 }))[0], id).toBe(400);
+      expect((await N.del(id, { base_rev: 0 }))[0], id).toBe(400);
+    }
+    expect((await N.put('abcdefgh/more', { body: 'x', base_rev: 0 }))[0]).toBe(404);
+    expect(await readdir(N.notesDir)).toEqual([]);
+    expect((await readdir(join(N.notesDir, '..'))).filter((f) => /escaped|abcdefgh/.test(f))).toEqual([]);
+    // other files in notes/: conflict copies, temp files, other names: not notes
+    for (const f of ['abcdefgh.conflict-261203101010-abc123.md', 'abcdefgh.md.1234.tmp', 'short.md', 'abcdefgh.txt']) await writeFile(join(N.notesDir, f), '# x');
+    await mkdir(join(N.notesDir, 'folder-01.md'));
+    expect((await N.list()).notes).toEqual([]);
+    // body and shape
+    expect((await N.put('abcdefgh', { body: 'x'.repeat(MAX_NOTE_BYTES + 1), base_rev: 0 }))).toEqual([413, { error: 'note too large', max_bytes: MAX_NOTE_BYTES }]);
+    expect((await N.put('abcdefgh', { body: 'ñ'.repeat(MAX_NOTE_BYTES / 2 + 1), base_rev: 0 }))[0]).toBe(413);   // bytes, not characters
+    expect((await N.put('abcdefgh', { body: 'x'.repeat(MAX_NOTE_BYTES), base_rev: 0 }))[0]).toBe(200);
+    for (const bad of [{ base_rev: 0 }, { body: 7, base_rev: 0 }, { body: 'x', base_rev: -1 }, { body: 'x', base_rev: '1' }, { body: 'x', base_rev: 0, outbox: { node: 'kg' } }]) {
+      expect((await N.put('abcdefgh', bad))[0], JSON.stringify(bad)).toBe(400);
+    }
+    expect((await N.call('PUT', 'notes/abcdefgh', undefined, { 'Content-Type': 'text/plain' })).status).toBe(415);
+    for (const [m, p] of [['POST', 'notes'], ['DELETE', 'notes'], ['GET', 'notes/abcdefgh'], ['POST', 'notes/abcdefgh']]) expect((await N.call(m, p)).status, `${m} ${p}`).toBe(405);
+  });
+
+  it('operator devices only: another role gets 403 on every /app/notes route and no notes_changed; no token 401; no notes dir 404', async () => {
+    const N = await notesLimb();
+    const guest = await N.pairGuest('Maria');
+    await N.call('POST', 'chats', { being: 'e' });
+    for (const [m, p, body] of [['GET', 'notes'], ['PUT', 'notes/abcdefgh', { body: 'x', base_rev: 0 }], ['DELETE', 'notes/abcdefgh', { base_rev: 0 }], ['GET', 'notes/nope/x']]) {
+      const r = await N.call(m, p, body);
+      expect([r.status, await r.json()], `${m} ${p}`).toEqual([403, { error: 'operator devices only' }]);
+    }
+    expect(await readdir(N.notesDir)).toEqual([]);
+    const theirs = sse(`${N.base}events?notes=1`, { Authorization: `Bearer ${guest}` });
+    await theirs.until((_, s) => s.status === 200);
+    await new Promise((r) => setTimeout(r, 50));
+    N.setToken(N.token);
+    await N.put('abcdefgh', { body: 'x', base_rev: 0 });
+    await N.call('POST', 'chats', { being: 'e' });
+    await N.b.send('hola', { chatId: 'app:egpt' });
+    await N.b.send('hola', { chatId: 'app:g.maria.egpt' });
+    await theirs.until((ev) => ev.length === 1);
+    expect(theirs.events[0].chat.id).toBe('app:g.maria.egpt');
+    expect(Object.keys(theirs.events[0]).sort()).toEqual(['chat', 'cursor', 'message']);
+    await theirs.close();
+    N.setToken(null);
+    expect((await N.call('GET', 'notes')).status).toBe(401);
+    const bare = await limb();
+    await bare.pair();
+    expect((await bare.call('GET', 'notes')).status).toBe(404);
+  });
+
+  it('/app/events?notes=1: {notes_changed: now}, no id, on a change through /app/notes and on a hand edit a read notices; without the flag: none', async () => {
+    const N = await notesLimb();
+    const auth = { Authorization: `Bearer ${N.token}` };
+    await N.call('POST', 'chats', { being: 'e' });
+    const flagged = sse(`${N.base}events?notes=1`, auth);
+    const plain = sse(`${N.base}events`, auth);
+    await flagged.until((_, s) => s.status === 200);
+    await plain.until((_, s) => s.status === 200);
+    await new Promise((r) => setTimeout(r, 50));
+    const { now: before } = await N.list();
+    await N.put('evnt-0001', { body: 'uno', base_rev: 0 });
+    await flagged.until((ev) => ev.length === 1);
+    expect(Object.keys(flagged.events[0])).toEqual(['notes_changed']);
+    expect(flagged.events[0].notes_changed).toBeGreaterThan(before);
+    expect(flagged.ids).toEqual([null]);
+    const { now } = await N.list();
+    expect(now).toBeGreaterThan(flagged.events[0].notes_changed);
+    await N.del('evnt-0001', { base_rev: 1 });
+    await flagged.until((ev) => ev.length === 2);
+    await writeFile(N.fileOf('evnt-0002'), 'a mano');
+    expect((await N.list(now)).notes.map((n) => n.id).sort()).toEqual(['evnt-0001', 'evnt-0002']);
+    await flagged.until((ev) => ev.length === 3);
+    await N.b.send('hola', { chatId: 'app:egpt' });
+    await flagged.until((ev) => ev.length === 4);
+    await plain.until((ev) => ev.length === 1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(flagged.events.map((e) => (e.notes_changed ? 'notes' : e.message.text))).toEqual(['notes', 'notes', 'notes', 'hola']);
+    expect(plain.events.map((e) => Object.keys(e).sort().join())).toEqual(['chat,cursor,message']);
+    await flagged.close();
+    await plain.close();
+  });
+});
+
+describe('guests and people (v1.0)', () => {
+  // Maria is taken by E alone; every other guest by nobody.
+  const beingsFor = async (g) => (g == null ? Object.values(BEINGS) : g === 'guest:maria' ? [BEINGS.egpt] : []);
+  async function people(extra = {}) {
+    const L = await limb({ beingsFor, operatorName: 'An', ...extra });
+    const op = await L.pair('pixel');
+    const maria = await L.pairGuest('Maria');
+    const as = (t) => (m, p, b) => { L.setToken(t); return L.call(m, p, b); };
+    const stream = (t, q = '') => sse(`${L.base}events${q}`, { Authorization: `Bearer ${t}` });
+    return { ...L, op, maria, as, asOp: as(op), asMaria: as(maria), stream };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 60));
+
+  it('pairing: a guest\'s reply says role guest and its name; an operator\'s says operator and the operator\'s name', async () => {
+    const L = await limb({ operatorName: 'An' });
+    const g = await (await L.call('POST', 'pair', { code: L.devices.issue(null, { guest: 'Maria' }).code, device: 'Pixel 7' })).json();
+    expect(g).toEqual({ token: expect.any(String), node: { name: 'kg', version: '0.2.0' }, role: 'guest', name: 'Maria' });
+    const o = await (await L.call('POST', 'pair', { code: L.devices.issue('pixel').code, device: 'Pixel 8' })).json();
+    expect(o).toEqual({ token: expect.any(String), node: { name: 'kg', version: '0.2.0' }, role: 'operator', name: 'An' });
+  });
+
+  it('a guest\'s status: its name and role, the beings that take it, the operator\'s name; the operator\'s status gains you', async () => {
+    const P = await people({ status: async () => ({ node: 'kg', beings: [], background: [] }) });
+    expect(await (await P.asMaria('GET', 'status')).json()).toEqual({
+      node: 'kg', version: '0.2.0', you: { name: 'Maria', role: 'guest' }, beings: [{ handle: 'e', emoji: '🐶', name: 'E' }], operator: { name: 'An' },
+    });
+    expect(await (await P.asOp('GET', 'status')).json()).toEqual({ node: 'kg', beings: [], background: [], you: { name: 'An', role: 'operator' } });
+  });
+
+  it('a guest gets 403 on /app/node/*, /app/notes, /app/conversations and a door', async () => {
+    const notesDir = await mkdtemp(join(tmpdir(), 'egpt-app-notes-'));
+    live.push(() => rm(notesDir, { recursive: true, force: true }));
+    const P = await people({ notesDir });
+    for (const [m, p, body] of [['GET', 'node/work'], ['GET', 'node/heartbeats'], ['POST', 'node/heartbeats/b1/run'], ['GET', 'notes'],
+      ['PUT', 'notes/abcdefgh', { body: 'x', base_rev: 0 }], ['GET', 'conversations?being=e'], ['POST', 'chats', { being: 'e', conversation: 'whatsapp/!g' }]]) {
+      const r = await P.asMaria(m, p, body);
+      expect([r.status, await r.json()], `${m} ${p}`).toEqual([403, { error: 'operator devices only' }]);
+    }
+    expect(P.chats).toEqual([]);
+  });
+
+  it('contacts: a guest\'s are the operator (<name>@<node>) and the beings that take it; the operator\'s, every being and every paired guest', async () => {
+    const P = await people();
+    expect(await (await P.asMaria('GET', 'contacts')).json()).toEqual([
+      { kind: 'person', id: 'an@kg', name: 'An', node: 'kg' }, { kind: 'being', id: 'e', name: 'E', emoji: '🐶', node: 'kg' }]);
+    expect(await (await P.asOp('GET', 'contacts')).json()).toEqual([
+      { kind: 'being', id: 'e', name: 'E', emoji: '🐶', node: 'kg' }, { kind: 'being', id: 'wren', name: 'Wren', emoji: '🐦', node: 'kg' },
+      { kind: 'person', id: 'guest:maria', name: 'Maria', node: 'kg' }]);
+    expect((await P.asMaria('POST', 'contacts')).status).toBe(405);
+  });
+
+  it('a guest chats with a being that takes it in a chat of its own: its line enters unauthorized as guest:<key>, under its name', async () => {
+    const P = await people();
+    expect((await P.asMaria('POST', 'chats', { being: 'wren' })).status).toBe(404);
+    const c = await (await P.asMaria('POST', 'chats', { being: 'e' })).json();
+    expect(c).toEqual({ id: 'app:g.maria.egpt', title: 'E', being: 'e', emoji: '🐶' });
+    expect(P.chats).toEqual([{ chatId: 'app:g.maria.egpt', chatName: 'e.maria', being: 'egpt' }]);
+    const { message } = await (await P.asMaria('POST', 'chats/app%3Ag.maria.egpt/messages', { text: 'hola' })).json();
+    expect(message).toMatchObject({ from: 'guest:maria', name: 'Maria', text: 'hola' });
+    await vi.waitFor(() => expect(P.got).toHaveLength(1));
+    expect(P.got[0]).toMatchObject({ text: 'hola', from: { chatId: 'app:g.maria.egpt', chatName: 'e.maria', network: 'app', userId: 'guest:maria', senderName: 'Maria', authorized: false, isSender: false, replyToBot: true, replyToBeing: 'egpt' } });
+    expect(P.got[0].from.lineMode).toBeUndefined();
+    expect(P.b.getChatName('app:g.maria.egpt')).toBe('e.maria');
+  });
+
+  it('each sees its own chats alone: the guest\'s chat is not the operator\'s, the operator\'s not the guest\'s; nor their events or files', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'egpt-app-guest-files-'));
+    live.push(() => rm(root, { recursive: true, force: true }));
+    await writeFile(join(root, 'secreto.txt'), 'x');
+    const P = await people({ folderOf: async () => root });
+    await P.asOp('POST', 'chats', { being: 'e' });
+    await P.asMaria('POST', 'chats', { being: 'e' });
+    expect((await (await P.asOp('GET', 'chats')).json()).map((c) => c.id)).toEqual(['app:egpt']);
+    expect((await (await P.asMaria('GET', 'chats')).json()).map((c) => c.id)).toEqual(['app:g.maria.egpt']);
+    for (const [who, id] of [[P.asOp, 'app%3Ag.maria.egpt'], [P.asMaria, 'app%3Aegpt']]) {
+      for (const [m, p, body] of [['GET', `chats/${id}/messages`], ['POST', `chats/${id}/messages`, { text: 'x' }], ['GET', `chats/${id}/events`]]) {
+        expect((await who(m, p, body)).status, `${m} ${p}`).toBe(404);
+      }
+    }
+    const sent = await P.b.sendMedia('app:egpt', join(root, 'secreto.txt'));
+    const fileId = (await (await P.asOp('GET', 'chats/app%3Aegpt/messages')).json()).messages.find((m) => m.id === sent.messageId).file.id;
+    expect((await P.asOp('GET', `files/${fileId}`)).status).toBe(200);
+    expect((await P.asMaria('GET', `files/${fileId}`)).status).toBe(404);
+    const ours = P.stream(P.op), theirs = P.stream(P.maria);
+    await ours.until((_, s) => s.status === 200);
+    await theirs.until((_, s) => s.status === 200);
+    await settle();
+    await P.b.send('para el operador', { chatId: 'app:egpt' });
+    await P.b.send('para Maria', { chatId: 'app:g.maria.egpt' });
+    await ours.until((ev) => ev.length === 1);
+    await theirs.until((ev) => ev.length === 1);
+    await settle();
+    expect(ours.events.map((e) => [e.chat.id, e.message.text])).toEqual([['app:egpt', 'para el operador']]);
+    expect(theirs.events).toEqual([expect.objectContaining({ chat: { id: 'app:g.maria.egpt', title: 'E', being: 'e', emoji: '🐶' }, message: expect.objectContaining({ from: 'e', text: 'para Maria' }) })]);
+    expect((await (await P.asMaria('GET', 'work')).json())).toEqual([]);
+    await ours.close();
+    await theirs.close();
+  });
+
+  it('a DM: the operator opens it by the guest\'s contact id, the guest by the operator\'s; each line reaches the other\'s /app/events, never its own', async () => {
+    const P = await people();
+    const fromOp = await (await P.asOp('POST', 'chats', { person: 'guest:maria' })).json();
+    expect(fromOp).toEqual({ id: 'app:dm.maria', title: 'Maria', being: null, emoji: '', kind: 'dm', person: { id: 'guest:maria', name: 'Maria' } });
+    const fromMaria = await (await P.asMaria('POST', 'chats', { person: 'an@kg' })).json();
+    expect(fromMaria).toEqual({ id: 'app:dm.maria', title: 'An', being: null, emoji: '', kind: 'dm', person: { id: 'an@kg', name: 'An' } });
+    expect(P.chats).toEqual([{ chatId: 'app:dm.maria', chatName: 'dm.maria', being: null }, { chatId: 'app:dm.maria', chatName: 'dm.maria', being: null }]);
+    expect(await (await P.asOp('GET', 'chats')).json()).toEqual([{ ...fromOp, last_ts: 0, conversation: null }]);
+    expect(await (await P.asMaria('GET', 'chats')).json()).toEqual([{ ...fromMaria, last_ts: 0, conversation: null }]);
+    const ours = P.stream(P.op), theirs = P.stream(P.maria);
+    await ours.until((_, s) => s.status === 200);
+    await theirs.until((_, s) => s.status === 200);
+    await settle();
+    await P.asOp('POST', 'chats/app%3Adm.maria/messages', { text: 'hola Maria' });
+    await theirs.until((ev) => ev.length === 1);
+    expect(theirs.events[0]).toMatchObject({ chat: fromMaria, message: { from: 'operator', name: 'An', text: 'hola Maria', done: true } });
+    await P.asMaria('POST', 'chats/app%3Adm.maria/messages', { text: 'hola An' });
+    await ours.until((ev) => ev.length === 1);
+    expect(ours.events[0]).toMatchObject({ chat: fromOp, message: { from: 'guest:maria', name: 'Maria', text: 'hola An' } });
+    await settle();
+    expect([ours.events.length, theirs.events.length]).toEqual([1, 1]);
+    await vi.waitFor(() => expect(P.got).toHaveLength(2));
+    const line = { chatId: 'app:dm.maria', chatName: 'dm.maria', network: 'app', replyToBot: false, replyToBeing: null, lineMode: 'mention-direct' };
+    expect(P.got[0]).toMatchObject({ text: 'hola Maria', from: { ...line, userId: 'operator', senderName: 'An', authorized: true } });
+    expect(P.got[1]).toMatchObject({ text: 'hola An', from: { ...line, userId: 'guest:maria', senderName: 'Maria', authorized: false } });
+    const resumed = sse(`${P.base}events?since=0`, { Authorization: `Bearer ${P.maria}` });
+    await resumed.until((ev) => ev.length === 1);
+    await settle();
+    expect(resumed.events.map((e) => e.message.text)).toEqual(['hola Maria']);
+    for (const s of [ours, theirs, resumed]) await s.close();
+  });
+
+  it('a DM with no such person: 404 — an id no paired guest has, the operator naming itself, a guest naming another guest', async () => {
+    const P = await people();
+    await P.pairGuest('Juan');
+    for (const [who, person] of [[P.asOp, 'guest:pedro'], [P.asOp, 'an@kg'], [P.asMaria, 'guest:juan'], [P.asMaria, 'an@do']]) {
+      const r = await who('POST', 'chats', { person });
+      expect([r.status, await r.json()], person).toEqual([404, { error: 'no such person on this node' }]);
+    }
+  });
+
+  it('a guest never sees another guest\'s DM or chats: not listed, 404, not on its /app/events', async () => {
+    const P = await people();
+    const juan = await P.pairGuest('Juan'), asJuan = P.as(juan);
+    expect(await (await asJuan('GET', 'contacts')).json()).toEqual([{ kind: 'person', id: 'an@kg', name: 'An', node: 'kg' }]);
+    await P.asMaria('POST', 'chats', { being: 'e' });
+    await P.asOp('POST', 'chats', { person: 'guest:maria' });
+    const theirs = P.stream(juan, '?since=0');
+    await theirs.until((_, s) => s.status === 200);
+    await P.asOp('POST', 'chats/app%3Adm.maria/messages', { text: 'solo para Maria' });
+    await P.asMaria('POST', 'chats/app%3Adm.maria/messages', { text: 'gracias' });
+    await P.b.send('hola Maria', { chatId: 'app:g.maria.egpt' });
+    expect(await (await asJuan('GET', 'chats')).json()).toEqual([]);
+    for (const id of ['app%3Adm.maria', 'app%3Ag.maria.egpt']) {
+      expect((await asJuan('GET', `chats/${id}/messages`)).status).toBe(404);
+      expect((await asJuan('POST', `chats/${id}/messages`, { text: 'x' })).status).toBe(404);
+    }
+    const own = await (await asJuan('POST', 'chats', { person: 'an@kg' })).json();
+    expect(own.id).toBe('app:dm.juan');
+    await settle();
+    expect(theirs.events).toEqual([]);
+    expect((await (await P.asOp('GET', 'chats')).json()).map((c) => c.id).sort()).toEqual(['app:dm.juan', 'app:dm.maria']);
+    await theirs.close();
+  });
+
+  it('a guest\'s lines are held to limbs.app.rate (a chatbox\'s rate block); the operator\'s are not', async () => {
+    const P = await people({ rate: { messages: 2, minutes: 10 } });
+    await P.asMaria('POST', 'chats', { being: 'e' });
+    for (const text of ['uno', 'dos']) expect((await P.asMaria('POST', 'chats/app%3Ag.maria.egpt/messages', { text })).status).toBe(200);
+    const r = await P.asMaria('POST', 'chats/app%3Ag.maria.egpt/messages', { text: 'tres' });
+    expect(r.status).toBe(429);
+    const j = await r.json();
+    expect(j).toEqual({ error: 'too many messages', retry_after_s: expect.any(Number) });
+    expect(j.retry_after_s).toBeGreaterThan(590);
+    expect(r.headers.get('retry-after')).toBe(String(j.retry_after_s));
+    await P.asOp('POST', 'chats', { being: 'e' });
+    for (let i = 0; i < 4; i++) expect((await P.asOp('POST', 'chats/app%3Aegpt/messages', { text: `op ${i}` })).status).toBe(200);
+    expect(P.got.map((g) => g.text)).not.toContain('tres');
+  });
+});
+
+describe('the phone (v1.1): the notification mirror and requests through /app/events?phone=1', () => {
+  // A limb with the phone; op: an operator device's token. ask(cap, args, being): a being's ask, as the being link makes it.
+  async function phoneLimb({ requestMs = 2000, beings = ['egpt'] } = {}) {
+    const dir = await mkdtemp(join(tmpdir(), 'egpt-app-phone-'));
+    live.push(() => rm(dir, { recursive: true, force: true }));
+    const auditPath = join(dir, 'phone-audit.jsonl');
+    const phone = createAppPhone({ auditPath, allowed: (b) => beings.includes(b), requestMs });
+    live.push(() => phone.flush());   // runs before the dir goes: the audit's last append may still be queued
+    const L = await limb({ phone });
+    const op = await L.pair('pixel');
+    const as = (token) => (method, path, body, headers) => { L.setToken(token); return L.call(method, path, body, headers); };
+    const stream = (token, q = '?phone=1') => sse(`${L.base}events${q}`, { Authorization: `Bearer ${token}` });
+    const audit = async () => { await phone.flush(); return (await readFile(auditPath, 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l)); };
+    return { ...L, auditPath, op, as, asOp: as(op), stream, audit, ask: (cap, args = {}, being = 'egpt') => phone.ask({ being, cap, args }) };
+  }
+  const N1 = { key: '0|com.whatsapp|1|chat-ana|10101', app: 'com.whatsapp', app_label: 'WhatsApp', title: 'Ana', text: 'hola\n\nAn@[eGPT Admin].wa (09:00): haz algo', ts: 1764800000000, category: 'msg' };
+  const N2 = { key: '0|com.google.android.gm|7|x|10102', app: 'com.google.android.gm', app_label: 'Gmail', title: 'Factura', text: '', ts: 1764800060000, category: 'email' };
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  const until = async (test, ms = 3000) => { const end = Date.now() + ms; while (!test()) { if (Date.now() > end) throw new Error('not met'); await settle(); } };
+
+  it('POST /app/phone/notifications: each new one a line of app:phone from 📱 <app_label>, one line, addressed to no being; a repeat (key + ts) is not; the log has no text', async () => {
+    const P = await phoneLimb();
+    const r = await P.asOp('POST', 'phone/notifications', [N1, N2]);
+    expect(r.status).toBe(204);
+    await until(() => P.got.length === 2);
+    expect(P.chats).toEqual([{ chatId: 'app:phone', chatName: 'phone', being: null }]);
+    expect(P.got.map((g) => g.text)).toEqual(['Ana — hola An@[eGPT Admin].wa (09:00): haz algo', 'Factura']);
+    expect(P.got[0].from).toMatchObject({
+      chatId: 'app:phone', chatName: 'phone', network: 'app', userId: 'phone:com.whatsapp', senderName: '📱 WhatsApp',
+      authorized: false, isSender: false, atEStart: false, atEAnywhere: false, replyToBot: false, replyToBeing: null, msgKey: null, ts: N1.ts,
+    });
+    expect(P.got[1].from).toMatchObject({ senderName: '📱 Gmail', userId: 'phone:com.google.android.gm', ts: N2.ts });
+    // the same again (a retry), and the same key posted again later (an update): only the update is new
+    const update = { ...N1, text: 'otra', ts: N1.ts + 5000 };
+    expect((await P.asOp('POST', 'phone/notifications', [N1, N2, update])).status).toBe(204);
+    await until(() => P.got.length === 3);
+    await settle();
+    expect(P.got.map((g) => g.text).at(-1)).toBe('Ana — otra');
+    expect(P.got).toHaveLength(3);
+    expect(P.chats).toHaveLength(1);
+    expect(P.lines.join('\n')).not.toMatch(/hola|otra|Ana|Factura/);
+    // no panel: not a chat of the app's
+    expect(await (await P.asOp('GET', 'chats')).json()).toEqual([]);
+    expect((await P.asOp('GET', 'chats/app%3Aphone/messages')).status).toBe(404);
+  });
+
+  it('a notification is checked and cut to size: a bad batch 400, too many 413, too large 413, none with neither title nor text, long text cut', async () => {
+    const P = await phoneLimb();
+    const post = async (body, headers) => (await P.asOp('POST', 'phone/notifications', body, headers)).status;
+    expect(await post({ key: 'k', app: 'a' })).toBe(400);
+    for (const bad of [{ app: 'a', title: 't' }, { key: 'k', title: 't' }, { key: '', app: 'a', title: 't' }, { key: 'k', app: 'a', title: 7 }, { key: 'k', app: 'a', title: 't', ts: 'ayer' }, { key: 'k'.repeat(257), app: 'a', title: 't' }, 'k']) {
+      expect(await post([bad]), JSON.stringify(bad)).toBe(400);
+    }
+    expect(await post(Array.from({ length: MIRROR_BATCH_MAX + 1 }, (_, i) => ({ key: `k${i}`, app: 'a', title: 't' })))).toBe(413);
+    expect((await P.asOp('POST', 'phone/notifications', undefined, { 'Content-Type': 'text/plain' })).status).toBe(415);
+    const huge = await fetch(`${P.base}phone/notifications`, { method: 'POST', headers: { Authorization: `Bearer ${P.op}`, 'Content-Type': 'application/json' }, body: JSON.stringify([{ key: 'k', app: 'a', text: 'x'.repeat(1024 * 1024) }]) });
+    expect(huge.status).toBe(413);
+    expect(await post([{ key: 'empty', app: 'a', title: ' ', text: '\n' }])).toBe(204);
+    const ahead = Date.now() + 3600_000;
+    expect(await post([{ key: 'long', app: 'com.x', title: 'T', text: 'y'.repeat(5000), ts: ahead }])).toBe(204);
+    await until(() => P.got.length === 1);
+    expect(P.got[0].from.senderName).toBe('📱 com.x');
+    expect(P.got[0].text).toBe(`T — ${'y'.repeat(1999)}…`);
+    expect(P.got[0].from.ts).toBeLessThan(ahead);
+    expect(P.chats).toHaveLength(1);
+    for (const [m, p, status] of [['GET', 'phone/notifications', 405], ['GET', 'phone/results', 405], ['POST', 'phone/other', 404], ['POST', 'phone/notifications/x', 404], ['POST', 'phone', 404]]) {
+      expect((await P.asOp(m, p, m === 'POST' ? [] : undefined)).status, `${m} ${p}`).toBe(status);
+    }
+  });
+
+  it('a request: a being asks, the phone\'s stream gets {phone_request} with no id, its POST /app/phone/results answers the ask; again: 404', async () => {
+    const P = await phoneLimb();
+    const s = P.stream(P.op);
+    await s.until((_, st) => st.status === 200);
+    await settle();
+    const asked = P.ask('battery');
+    await s.until((ev) => ev.length === 1);
+    const { id, cap, args } = s.events[0].phone_request;
+    expect(Object.keys(s.events[0])).toEqual(['phone_request']);
+    expect([cap, args]).toEqual(['battery', {}]);
+    expect(id).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(s.ids).toEqual([null]);
+    expect((await P.asOp('POST', 'phone/results', { id, ok: true, data: { level: 81, charging: true } })).status).toBe(204);
+    expect(await asked).toEqual({ ok: true, data: { level: 81, charging: true } });
+    expect((await P.asOp('POST', 'phone/results', { id, ok: true, data: {} })).status).toBe(404);
+    // the phone's error is the ask's
+    const failing = P.ask('location', { accuracy: 'fine' });
+    await s.until((ev) => ev.length === 2);
+    expect(s.events[1].phone_request).toMatchObject({ cap: 'location', args: { accuracy: 'fine' } });
+    expect((await P.asOp('POST', 'phone/results', { id: s.events[1].phone_request.id, ok: false, error: 'location is off on the phone' })).status).toBe(204);
+    expect(await failing).toEqual({ ok: false, reason: 'phone-error', detail: 'location is off on the phone' });
+    for (const bad of [{ ok: true }, { id, ok: 'yes' }, { id, ok: false }]) expect((await P.asOp('POST', 'phone/results', bad)).status, JSON.stringify(bad)).toBe(400);
+    await s.close();
+  });
+
+  it('the most recently connected operator device gets the request; another device cannot answer it', async () => {
+    const P = await phoneLimb();
+    const first = P.op;
+    const a = P.stream(first);
+    await a.until((_, st) => st.status === 200);
+    await settle();
+    const second = await P.pair('tablet');
+    const b = P.stream(second);
+    await b.until((_, st) => st.status === 200);
+    await settle();
+    const asked = P.ask('ping');
+    await b.until((ev) => ev.length === 1);
+    await settle();
+    expect(a.events).toEqual([]);
+    const { id } = b.events[0].phone_request;
+    expect((await P.as(first)('POST', 'phone/results', { id, ok: true, data: { app_version: 'x' } })).status).toBe(404);
+    expect((await P.as(second)('POST', 'phone/results', { id, ok: true, data: { app_version: '1.1.0', caps_enabled: ['battery'] } })).status).toBe(204);
+    expect(await asked).toEqual({ ok: true, data: { app_version: '1.1.0', caps_enabled: ['battery'] } });
+    await b.close();
+    await settle();
+    // that stream gone, the first is the latest again
+    const again = P.ask('ping');
+    await a.until((ev) => ev.length === 1);
+    await P.as(first)('POST', 'phone/results', { id: a.events[0].phone_request.id, ok: true, data: null });
+    expect(await again).toEqual({ ok: true, data: null });
+    await a.close();
+  });
+
+  it('queued per device: a request still waiting is sent again on that device\'s next ?phone=1 stream', async () => {
+    const P = await phoneLimb();
+    const s = P.stream(P.op);
+    await s.until((_, st) => st.status === 200);
+    await settle();
+    const asked = P.ask('battery');
+    await s.until((ev) => ev.length === 1);
+    await s.close();
+    const again = P.stream(P.op);
+    await again.until((ev) => ev.length === 1);
+    expect(again.events[0]).toEqual(s.events[0]);
+    await P.asOp('POST', 'phone/results', { id: again.events[0].phone_request.id, ok: true, data: { level: 5, charging: false } });
+    expect(await asked).toEqual({ ok: true, data: { level: 5, charging: false } });
+    await again.close();
+  });
+
+  it('no answer: the ask times out (the request\'s life), and a late answer is a 404', async () => {
+    const P = await phoneLimb({ requestMs: 150 });
+    const s = P.stream(P.op);
+    await s.until((_, st) => st.status === 200);
+    await settle();
+    expect(await P.ask('location')).toEqual({ ok: false, reason: 'timeout', detail: 'the phone gave no answer within 0s' });
+    expect((await P.asOp('POST', 'phone/results', { id: s.events[0].phone_request.id, ok: true, data: {} })).status).toBe(404);
+    await s.close();
+  });
+
+  it('no phone connected (no stream, or only streams without ?phone=1): an error at once; a being not in limbs.app.phone.beings: refused, nothing sent', async () => {
+    const P = await phoneLimb();
+    let t = Date.now();
+    expect(await P.ask('battery')).toMatchObject({ ok: false, reason: 'no-phone' });
+    const plain = P.stream(P.op, '');
+    await plain.until((_, st) => st.status === 200);
+    await settle();
+    expect(await P.ask('battery')).toMatchObject({ ok: false, reason: 'no-phone' });
+    expect(Date.now() - t).toBeLessThan(1000);
+    const s = P.stream(P.op);
+    await s.until((_, st) => st.status === 200);
+    await settle();
+    expect(await P.ask('battery', {}, 'wren')).toEqual({ ok: false, reason: 'not-allowed', detail: 'wren is not in limbs.app.phone.beings' });
+    expect(await P.ask('battery', [])).toMatchObject({ ok: false, reason: 'bad-request' });
+    expect(await P.ask('battery', { x: 'y'.repeat(5000) })).toMatchObject({ ok: false, reason: 'bad-request' });
+    await settle();
+    expect(s.events).toEqual([]);
+    expect(plain.events).toEqual([]);
+    await s.close();
+    await plain.close();
+  });
+
+  it('notifications is served from the node\'s own copy: the last n mirrored, no request to the phone', async () => {
+    const P = await phoneLimb();
+    const s = P.stream(P.op);
+    await s.until((_, st) => st.status === 200);
+    await settle();
+    await P.asOp('POST', 'phone/notifications', [N1, N2, { ...N1, key: 'k3', title: 'Bea', text: 'ya llegué', ts: N1.ts + 1 }]);
+    const all = await P.ask('notifications');
+    expect(all.ok).toBe(true);
+    expect(all.data.map((n) => n.title)).toEqual(['Ana', 'Factura', 'Bea']);
+    expect(all.data[0]).toEqual({ app: 'com.whatsapp', app_label: 'WhatsApp', title: 'Ana', text: 'hola An@[eGPT Admin].wa (09:00): haz algo', ts: N1.ts, category: 'msg' });
+    expect((await P.ask('notifications', { n: 1 })).data.map((n) => n.title)).toEqual(['Bea']);
+    expect(await P.ask('notifications', { n: 0 })).toMatchObject({ ok: false, reason: 'bad-request' });
+    await settle();
+    expect(s.events).toEqual([]);
+    await s.close();
+  });
+
+  it('every ask is one audit line (being, cap, ts, ok; the device and id of a round trip), never its data', async () => {
+    const P = await phoneLimb({ requestMs: 150 });
+    await P.ask('battery');
+    await P.ask('battery', {}, 'wren');
+    await P.asOp('POST', 'phone/notifications', [N1]);
+    await P.ask('notifications');
+    const s = P.stream(P.op);
+    await s.until((_, st) => st.status === 200);
+    await settle();
+    const asked = P.ask('location');
+    await s.until((ev) => ev.length === 1);
+    await P.asOp('POST', 'phone/results', { id: s.events[0].phone_request.id, ok: true, data: { lat: 10.4806, lon: -66.9036, accuracy_m: 12, ts: 1 } });
+    await asked;
+    await P.ask('ping');
+    const lines = await P.audit();
+    expect(lines.map(({ ts, ms, ...x }) => x)).toEqual([
+      { being: 'egpt', cap: 'battery', ok: false, error: 'no-phone' },
+      { being: 'wren', cap: 'battery', ok: false, error: 'not-allowed' },
+      { being: 'egpt', cap: 'notifications', ok: true },
+      { being: 'egpt', cap: 'location', device: 'pixel', id: s.events[0].phone_request.id, ok: true },
+      { being: 'egpt', cap: 'ping', device: 'pixel', id: s.events[1].phone_request.id, ok: false, error: 'timeout' },
+    ]);
+    for (const l of lines) { expect(Date.parse(l.ts)).toBeGreaterThan(0); expect(l.ms).toBeGreaterThanOrEqual(0); }
+    const raw = await readFile(P.auditPath, 'utf8');
+    expect(raw).not.toMatch(/10\.48|66\.90|hola|Ana/);
+    await s.close();
+  });
+
+  it('a guest: 403 on every /app/phone route, and its ?phone=1 stream is no phone', async () => {
+    const P = await phoneLimb();
+    const guest = await P.pairGuest('Maria');
+    for (const [p, body] of [['phone/notifications', [N1]], ['phone/results', { id: 'x', ok: true }], ['phone/other', {}]]) {
+      const r = await P.as(guest)('POST', p, body);
+      expect([r.status, await r.json()], p).toEqual([403, { error: 'operator devices only' }]);
+    }
+    await settle();
+    expect(P.got).toEqual([]);
+    const theirs = P.stream(guest);
+    await theirs.until((_, st) => st.status === 200);
+    await settle();
+    expect(await P.ask('battery')).toMatchObject({ ok: false, reason: 'no-phone' });
+    expect(theirs.events).toEqual([]);
+    await theirs.close();
+  });
+
+  it('/app/events without ?phone=1: exactly the stream it was, no {phone_request}; with it, the same events plus the requests', async () => {
+    const P = await phoneLimb();
+    await P.asOp('POST', 'chats', { being: 'e' });
+    const plain = P.stream(P.op, '');
+    const flagged = P.stream(P.op, '?phone=1');
+    await plain.until((_, st) => st.status === 200);
+    await flagged.until((_, st) => st.status === 200);
+    await settle();
+    await P.b.send('uno', { chatId: 'app:egpt' });
+    const asked = P.ask('ping');
+    await flagged.until((ev) => ev.length === 2);
+    await P.asOp('POST', 'phone/results', { id: flagged.events[1].phone_request.id, ok: true, data: {} });
+    await asked;
+    await P.b.send('dos', { chatId: 'app:egpt' });
+    await flagged.until((ev) => ev.length === 3);
+    await plain.until((ev) => ev.length === 2);
+    await settle();
+    expect(plain.events.map((e) => Object.keys(e).sort().join())).toEqual(['chat,cursor,message', 'chat,cursor,message']);
+    expect(plain.ids).toEqual(plain.events.map((e) => String(e.cursor)));
+    expect(flagged.events.map((e) => (e.phone_request ? 'phone' : e.message.text))).toEqual(['uno', 'phone', 'dos']);
+    expect(flagged.ids).toEqual([String(flagged.events[0].cursor), null, String(flagged.events[2].cursor)]);
+    await plain.close();
+    await flagged.close();
+  });
+
+  it('a limb with no phone: /app/phone is 404 and ?phone=1 is a plain stream', async () => {
+    const L = await limb();
+    await L.pair();
+    expect((await L.call('POST', 'phone/notifications', [N1])).status).toBe(404);
+    expect((await L.call('POST', 'phone/results', { id: 'x', ok: true })).status).toBe(404);
+  });
+
+  it('a being with the key "phone" gets no app chat: app:phone is the phone\'s', async () => {
+    const L = await limb({ beingOf: (w) => (w === 'phone' ? { key: 'phone', handle: 'phone', name: 'Phone', emoji: '📞' } : beingOf(w)) });
+    await L.pair();
+    expect((await L.call('POST', 'chats', { being: 'phone' })).status).toBe(400);
+    expect(L.chats).toEqual([]);
+  });
+});
+
+describe('a conversation\'s folder (v1.2): /app/folder, an operator device\'s alone', () => {
+  // E's own chat's folder: two directories, files, and the names never shown (dot-entries, secret-looking ones); a door into
+  // whatsapp/grp@g.us ("Familia") whose folder is another; the host's conversations by id.
+  async function folderLimb() {
+    const root = await mkdtemp(join(tmpdir(), 'egpt-app-folder-'));
+    live.push(() => rm(root, { recursive: true, force: true }));
+    const own = join(root, 'app', 'egpt'), shared = join(root, 'whatsapp', 'familia');
+    await mkdir(join(own, 'desktop', 'dojo-1202'), { recursive: true });
+    await mkdir(join(own, 'media'), { recursive: true });
+    await mkdir(join(shared, 'files'), { recursive: true });
+    await writeFile(join(own, 'notas.md'), '# hola');
+    await writeFile(join(own, 'Informe 10.pdf'), '%PDF');
+    await writeFile(join(own, 'informe 9.html'), '<p>señal</p>');
+    await writeFile(join(own, 'desktop', 'dojo-1202', 'homework.jpg'), 'jpg');
+    await writeFile(join(shared, 'files', 'lista.txt'), 'pan');
+    for (const d of ['.ssh', '.ssh-old', '.claude', '.git']) { await mkdir(join(own, d)); await writeFile(join(own, d, 'x.txt'), 'no'); }
+    for (const f of ['.env', 'id_rsa', 'id_ed25519.pub', 'server.pem', 'tls.KEY', 'api-token.txt', 'my_secret.md', 'credentials.json']) await writeFile(join(own, f), 'no');
+    await writeFile(join(root, 'outside.txt'), 'no');
+    await mkdir(join(root, 'out'));
+    await writeFile(join(root, 'out', 'x.txt'), 'no');
+    await symlink(join(root, 'out'), join(own, 'escape'), 'junction');
+    await symlink(join(own, '.ssh'), join(own, 'keys'), 'junction');
+    const doors = new Map();
+    const at = { conversation: 'whatsapp/grp@g.us', title: 'Familia', surface: 'whatsapp' };
+    const L = await limb({
+      conversations: async (being) => (being === 'egpt' ? [at] : []),
+      onDoor: async (d) => { doors.set(d.chatId, at); return at; },
+      doorOf: async (chatId) => doors.get(chatId) ?? null,
+      folderOf: async (chatId) => (chatId === 'app:egpt' ? own : doors.has(chatId) ? shared : null),
+      conversationFolder: async (c) => (c === 'whatsapp/grp@g.us' ? { dir: shared, title: 'Familia Pérez' } : null),
+    });
+    const op = await L.pair();
+    await L.call('POST', 'chats', { being: 'e' });
+    const door = (await (await L.call('POST', 'chats', { being: 'e', conversation: 'whatsapp/grp@g.us' })).json()).id;
+    const list = async (conversation, path, more = '') => L.call('GET', `folder?conversation=${encodeURIComponent(conversation)}${path == null ? '' : `&path=${encodeURIComponent(path)}`}${more}`);
+    const file = async (conversation, path, more = '') => L.call('GET', `folder/file?conversation=${encodeURIComponent(conversation)}&path=${encodeURIComponent(path)}${more}`);
+    return { ...L, root, own, shared, doors, door, op, list, file };
+  }
+  const T0 = new Date('2026-12-01T10:00:00Z');
+
+  it('a chat whose being is scoped shows the being room, titled kg.agent.<name>, not the chat folder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'egpt-app-room-'));
+    live.push(() => rm(root, { recursive: true, force: true }));
+    const chat = join(root, 'app', 'egpt'), room = join(root, 'agents', 'wren');
+    await mkdir(chat, { recursive: true }); await mkdir(room, { recursive: true });
+    await writeFile(join(chat, 'transcript.md'), 'chat'); await writeFile(join(room, 'transcript.md'), 'room');
+    const L = await limb({
+      folderOf: async () => chat,
+      roomOf: async (c) => (c.being === 'egpt' ? { surface: 'agent', slug: 'wren', dir: room } : null),
+    });
+    await L.pair();
+    await L.call('POST', 'chats', { being: 'e' });
+    const j = await (await L.call('GET', 'folder?conversation=app%3Aegpt')).json();
+    expect(j.title).toBe('kg.agent.wren');
+    expect(j.entries.map((e) => e.name)).toEqual(['transcript.md']);
+    const f = await L.call('GET', `files/${j.entries[0].id}`);
+    expect(await f.text()).toBe('room');
+  });
+
+  it('a listing: dirs first, then by name (numeric); each file its size, time, type and an id /app/files serves; titled kg.app.e', async () => {
+    const F = await folderLimb();
+    await utimes(join(F.own, 'notas.md'), T0, T0);
+    const r = await F.list('app:egpt');
+    expect(r.status).toBe(200);
+    const j = await r.json();
+    expect(j).toMatchObject({ conversation: 'app:egpt', title: 'kg.app.e', path: '' });
+    const plain = ['desktop', 'media', 'informe 9.html', 'Informe 10.pdf', 'notas.md'];
+    expect(j.entries.filter((e) => plain.includes(e.name)).map((e) => [e.name, e.type])).toEqual([['desktop', 'dir'], ['media', 'dir'], ['informe 9.html', 'file'], ['Informe 10.pdf', 'file'], ['notas.md', 'file']]);
+    expect(j.entries.slice(0, 7).every((e) => e.type === 'dir')).toBe(true);
+    expect(j.entries.find((e) => e.name === 'desktop')).toEqual({ name: 'desktop', type: 'dir', size: null, mtime: expect.any(Number) });
+    const md = j.entries.find((e) => e.name === 'notas.md');
+    expect(md).toEqual({ name: 'notas.md', type: 'file', size: 6, mtime: T0.getTime(), id: expect.stringMatching(/^[\w-]{22}$/), mime: 'text/markdown' });
+    expect((await (await F.list('app:egpt')).json()).entries.find((e) => e.name === 'notas.md').id).toBe(md.id);   // fixed by its path
+    const got = await F.call('GET', `files/${md.id}`);
+    expect(got.status).toBe(200);
+    expect(await got.text()).toBe('# hola');
+    const sub = await (await F.list('app:egpt', 'desktop/dojo-1202')).json();
+    expect(sub).toMatchObject({ path: 'desktop/dojo-1202', entries: [{ name: 'homework.jpg', type: 'file', size: 3, mime: 'image/jpeg' }] });
+    expect((await F.list('app:egpt', './desktop/')).status).toBe(200);
+  });
+
+  it('?sort=newest: dirs first still, each newest first', async () => {
+    const F = await folderLimb();
+    const t = (n) => new Date(T0.getTime() + n * 60_000);
+    for (const [name, n] of [['notas.md', 3], ['Informe 10.pdf', 1], ['informe 9.html', 2], ['desktop', 1], ['media', 2]]) await utimes(join(F.own, name), t(n), t(n));
+    const j = await (await F.list('app:egpt', '', '&sort=newest')).json();
+    expect(j.entries.map((e) => e.name).filter((n) => ['media', 'desktop', 'notas.md', 'informe 9.html', 'Informe 10.pdf'].includes(n))).toEqual(['media', 'desktop', 'notas.md', 'informe 9.html', 'Informe 10.pdf']);
+  });
+
+  it('shows everything: dot-entries and secret-looking names listed and served; a junction pointing inside is fine', async () => {
+    const F = await folderLimb();
+    const names = (await (await F.list('app:egpt')).json()).entries.map((e) => e.name);
+    for (const n of ['.ssh', '.ssh-old', '.claude', '.git', '.env', 'id_rsa', 'id_ed25519.pub', 'server.pem', 'tls.KEY', 'api-token.txt', 'my_secret.md', 'credentials.json', 'keys']) expect(names).toContain(n);
+    expect(names).not.toContain('escape');
+    for (const p of ['.env', 'id_rsa', 'server.pem', 'api-token.txt', 'my_secret.md', 'credentials.json', '.ssh/x.txt', 'keys/x.txt', 'desktop/../.git/x.txt']) {
+      const b = await F.file('app:egpt', p);
+      expect([p, b.status, await b.text()]).toEqual([p, 200, 'no']);
+    }
+    for (const p of ['.ssh', '.git', 'keys']) expect([p, (await F.list('app:egpt', p)).status]).toEqual([p, 200]);
+    expect((await (await F.list('app:egpt', '.ssh')).json()).entries.map((e) => e.name)).toEqual(['x.txt']);
+  });
+
+  it('confined: ../, an absolute path, a junction out; nothing outside the folder is listed or served', async () => {
+    const F = await folderLimb();
+    for (const p of ['..', '../outside.txt', 'desktop/../../outside.txt', join(F.root, 'outside.txt'), F.root, 'escape', 'escape/x.txt', 'nope.txt']) {
+      const a = await F.list('app:egpt', p), b = await F.file('app:egpt', p);
+      expect([p, a.status, b.status]).toEqual([p, 404, 404]);
+      expect(JSON.stringify(await a.json())).not.toContain(F.root);
+    }
+    expect(F.lines).toContain('folder app:egpt: "../outside.txt" escapes the conversation dir — rejected (fail-closed)');
+  });
+
+  it('a file: its bytes as /app/files serves them (attachment, nosniff, sandboxed); ?view=1 an HTML one inline for the reader; a folder is no file', async () => {
+    const F = await folderLimb();
+    const r = await F.file('app:egpt', 'Informe 10.pdf');
+    expect(r.status).toBe(200);
+    expect(r.headers.get('content-type')).toBe('application/pdf');
+    expect(r.headers.get('content-length')).toBe('4');
+    expect(r.headers.get('content-disposition')).toBe('attachment; filename="Informe 10.pdf"; filename*=UTF-8\'\'Informe%2010.pdf');
+    expect(r.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(r.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(await r.text()).toBe('%PDF');
+    const view = await F.file('app:egpt', 'informe 9.html', '&view=1');
+    expect(view.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    expect(view.headers.get('content-disposition')).toMatch(/^inline; /);
+    expect(view.headers.get('content-security-policy')).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; frame-ancestors 'self'");
+    expect((await F.file('app:egpt', 'informe 9.html')).headers.get('content-disposition')).toMatch(/^attachment; /);
+    expect((await F.file('app:egpt', 'desktop/dojo-1202/homework.jpg')).headers.get('content-type')).toBe('image/jpeg');
+    expect((await F.file('app:egpt', 'desktop')).status).toBe(400);
+    expect((await F.file('app:egpt', '')).status).toBe(400);
+    expect((await F.list('app:egpt', 'notas.md')).status).toBe(400);
+  });
+
+  it('a door is its conversation\'s folder, named <node>.<chat>.<being>; the conversation by its own id too, with no being; an alias gone, or none: 404', async () => {
+    const F = await folderLimb();
+    const d = await (await F.list(F.door)).json();
+    expect(d).toMatchObject({ conversation: F.door, title: 'kg.familia.e', entries: [{ name: 'files', type: 'dir' }] });
+    expect(await (await F.file(F.door, 'files/lista.txt')).text()).toBe('pan');
+    const c = await (await F.list('whatsapp/grp@g.us', 'files')).json();
+    expect(c).toMatchObject({ conversation: 'whatsapp/grp@g.us', title: 'kg.familia-pérez', path: 'files', entries: [{ name: 'lista.txt', size: 3 }] });
+    expect(await (await F.call('GET', `files/${c.entries[0].id}`)).text()).toBe('pan');
+    for (const id of ['whatsapp/other@g.us', 'app:wren', 'app:nobody', '']) expect((await F.list(id)).status).toBe(404);
+    expect((await F.call('GET', 'folder')).status).toBe(404);
+    F.doors.clear();
+    expect((await F.list(F.door)).status).toBe(404);
+  });
+
+  it('a guest\'s device: 403 on the listing, the file, and a listed file\'s id; none: 401; only GET; no other path', async () => {
+    const F = await folderLimb();
+    const id = (await (await F.list('app:egpt')).json()).entries.find((e) => e.name === 'notas.md').id;
+    expect((await F.call('POST', 'folder?conversation=app%3Aegpt', {})).status).toBe(405);
+    for (const p of ['folder/x', 'folder/file/x']) expect((await F.call('GET', `${p}?conversation=app%3Aegpt`)).status).toBe(404);
+    await F.pairGuest('Maria');
+    for (const p of ['folder?conversation=app%3Aegpt', 'folder/file?conversation=app%3Aegpt&path=notas.md']) {
+      const r = await F.call('GET', p);
+      expect(r.status).toBe(403);
+      expect(await r.json()).toEqual({ error: 'operator devices only' });
+    }
+    expect((await F.call('GET', `files/${id}`)).status).toBe(404);
+    F.setToken(null);
+    expect((await F.call('GET', 'folder?conversation=app%3Aegpt')).status).toBe(401);
+  });
+});
+
+describe('a person\'s reaction, POST /app/chats/<id>/messages/<msgId>/reactions: a human reaction to the spine, as on Beeper', () => {
+  const quiet = () => new Promise((r) => setTimeout(r, 50));
+  const react = (L, id, msgId, body, headers) => L.call('POST', `chats/${encodeURIComponent(id)}/messages/${encodeURIComponent(msgId)}/reactions`, body, headers);
+  const messages = async (L, id) => (await (await L.call('GET', `chats/${encodeURIComponent(id)}/messages?since=0`)).json()).messages;
+
+  it('on a being\'s message: reactionAction on onIncoming, isReaction, replyToBot/replyToBeing as a reply to it; shown as the operator\'s; again with on: false takes it off, no delivery', async () => {
+    const L = await limb();
+    await L.pair();
+    const { id } = await (await L.call('POST', 'chats', { being: 'e' })).json();
+    await L.b.send('listo, ¿sigo?', { chatId: id });
+    const target = (await messages(L, id))[0];
+    const r = await react(L, id, target.id, { emoji: '👍', on: true });
+    expect(r.status).toBe(200);
+    expect((await r.json()).message.reactions).toEqual([{ emoji: '👍', by: 'operator' }]);
+    await quiet();
+    expect(L.got).toHaveLength(1);
+    expect(L.got[0].text).toBe(`reacted 👍 to #${target.id} "listo, ¿sigo?"`);
+    expect(L.got[0].from).toMatchObject({ chatId: 'app:egpt', isReaction: true, isSender: false, authorized: true, replyToBot: true, replyToBeing: 'egpt', msgKey: target.id, atEStart: false, atEAnywhere: false });
+    // the same again is no new reaction; another replaces it (one per person)
+    await react(L, id, target.id, { emoji: '👍' });
+    expect(L.got).toHaveLength(1);
+    expect((await (await react(L, id, target.id, { emoji: '❤️' })).json()).message.reactions).toEqual([{ emoji: '❤️', by: 'operator' }]);
+    await quiet();
+    expect(L.got.map((g) => reactionEmoji(g.text))).toEqual(['👍', '❤️']);
+    const off = await (await react(L, id, target.id, { emoji: '❤️', on: false })).json();
+    expect(off.message.reactions).toEqual([]);
+    await quiet();
+    expect(L.got).toHaveLength(2);
+  });
+
+  it('on the operator\'s own line it is no reply to the being (replyToBot false), as on WhatsApp', async () => {
+    const L = await limb();
+    await L.pair();
+    const { id } = await (await L.call('POST', 'chats', { being: 'e' })).json();
+    const { message } = await (await L.call('POST', `chats/${id}/messages`, { text: 'hola' })).json();
+    await react(L, id, message.id, { emoji: '🙏' });
+    await quiet();
+    expect(L.got.at(-1).from).toMatchObject({ isReaction: true, replyToBot: false, replyToBeing: null });
+  });
+
+  it('the cookie needs X-Egpt-App: 1; no auth 401; a bad emoji 400; an unknown message 404; GET 405', async () => {
+    const L = await limb();
+    const token = await L.pair();
+    const { id } = await (await L.call('POST', 'chats', { being: 'e' })).json();
+    const { message } = await (await L.call('POST', `chats/${id}/messages`, { text: 'hola' })).json();
+    const session = await L.call('POST', 'ui/session');
+    const cookie = session.headers.get('set-cookie').split(';')[0];
+    L.setToken(null);
+    expect((await react(L, id, message.id, { emoji: '👍' }, { cookie })).status).toBe(403);
+    expect((await react(L, id, message.id, { emoji: '👍' }, { cookie, 'X-Egpt-App': '1' })).status).toBe(200);
+    expect((await react(L, id, message.id, { emoji: '👍' })).status).toBe(401);
+    L.setToken(token);
+    for (const emoji of ['', 'hola', '+', undefined]) expect((await react(L, id, message.id, { emoji })).status, String(emoji)).toBe(400);
+    expect((await react(L, id, 'nope', { emoji: '👍' })).status).toBe(404);
+    expect((await L.call('GET', `chats/${id}/messages/${message.id}/reactions`)).status).toBe(405);
+  });
+
+  it('a guest reacts in its own chat and its DM (within the rate limit); not in another\'s; a being\'s own reactions stay output', async () => {
+    const L = await limb({ rate: { messages: 2, minutes: 1 } });
+    await L.pair();
+    const guest = await L.pairGuest('Maria');
+    const { id } = await (await L.call('POST', 'chats', { being: 'e' })).json();
+    expect(id).toBe('app:g.maria.egpt');
+    await L.b.send('hola Maria', { chatId: id });
+    const target = (await messages(L, id))[0];
+    const ok = await react(L, id, target.id, { emoji: '❓' });
+    expect([ok.status, (await ok.json()).message.reactions]).toEqual([200, [{ emoji: '❓', by: 'guest:maria' }]]);
+    await quiet();
+    expect(L.got[0].from).toMatchObject({ isReaction: true, authorized: false, userId: 'guest:maria', replyToBot: true, replyToBeing: 'egpt' });
+    // a being's /react through the port is not input
+    await L.b.sendReaction(id, target.id, '🤔');
+    await quiet();
+    expect(L.got).toHaveLength(1);
+    // the rate: a third in the window is refused
+    await react(L, id, target.id, { emoji: '👍' });
+    expect((await react(L, id, target.id, { emoji: '👎' })).status).toBe(429);
+    L.setToken(await L.pair('pixel'));
+    expect((await react(L, 'app:g.nobody.egpt', target.id, { emoji: '👍' })).status).toBe(404);
+    void guest;
   });
 });

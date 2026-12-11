@@ -1,12 +1,18 @@
 // chat.js — one chat: its messages (GET …/messages), live over SSE (…/events, resumed from the last seq), edits in place
 // by id; the composer sends text (POST …/messages) and files (POST …/files), each with a client id so a retry is safe.
-// Work messages (v0.6) are not shown: the header's badge says the newest one and opens the chat's work queue (work.js);
-// a footer under the being's last message says it too, its items on a tap.
+// Work messages (v0.6) are not shown, nor trusted: the header's badge says what runs for the chat now (chatWork, work.js:
+// the node's registry) and opens the chat's work queue; a footer under the being's last message says it too, its items on a tap.
 // Images open in the viewer over the chat (viewer.js): the chat's, from a message; a staged one, from its chip.
 // An upload whose save failed (file.failed, v0.7): a tap sends it again from the File this view still holds, else opens
 // the picker to choose it again.
-// Text selected in a bubble shows Quote (quote.js); a bubble held without a selection offers Quote message and Copy.
-// A message's reactions (the emoji train, the steer ack) are chips at its bubble's corner, redrawn as each edit comes.
+// Text selected in a bubble shows Quote (quote.js). A hold on a bubble selects natively; the menu (⋯ in its meta line, or a
+// hold that ends with nothing selected) offers the reactions, Reply, Quote message and Copy. Reply shows a strip over the
+// composer; the next text goes with reply_to, and the bubble quotes its message in a small header (not in a door).
+// A message's reactions (the emoji train, the steer ack, yours) are chips at its bubble's corner, redrawn as each edit comes;
+// a bubble held offers a quick row of reactions (👍 👎 ❓ ❤️ 😂 🙏 and any other), yours again takes it off.
+// 📁 opens the chat's conversation folder (folder.js, an operator's, not in a DM); a path of it in a being's message is a link.
+// Audio (a voice note) plays inline, one <audio> per file kept across redraws; one ending starts the next below if audio.
+// A door (v1.3) is its chat: a person's line says who (name); one that takes no line (read_only) says why instead of a composer.
 import { api, upload, sendText, newId, chatPath, fileUrl, openInApp, BASE, MAX_FILE_BYTES, ApiError } from './api.js';
 import { h, header, hhmm, dayKey, dayLabel, size, showError } from './dom.js';
 import { renderMarkdown } from './markdown.js';
@@ -14,27 +20,34 @@ import { readable, readerHref, remember } from './reader.js';
 import { composer } from './composer.js';
 import { asQuote, clip, selectionQuoter } from './quote.js';
 import { imageViewer } from './viewer.js';
-import { MARK } from './work.js';
+import { MARK, chatWork, minutesOf, settled } from './work.js';
+import { folderHref, pathLinks } from './folder.js';
 
 const GROUP_MS = 5 * 60_000;   // a sender's messages this close share one avatar
-const JUST_MS = 10 * 60_000;   // finished work keeps its ✓ this long
-const PRESS_MS = 500;           // a bubble held this long offers Quote message / Copy
+const PRESS_MS = 500;           // a hold this long, ended with nothing selected, opens the menu
 const PRESS_SLOP = 10;          // px a finger may drift meanwhile
 const IMG_RETRIES = 3;          // a thumbnail that fails loads again after 1, 2, 4 s
 const isImage = (mime) => /^image\//.test(mime ?? '');
+const isAudio = (f) => /^audio\//.test(f.mime ?? '') || /\.(ogg|opus|oga|m4a|mp3|aac|wav)$/i.test(f.name ?? '');
 
 export function chatView(chatId) {
-  let chat = { emoji: '' };
+  let chat = { id: chatId, emoji: '' };
+  // The viewer's own line: the operator's; a guest's (v1.0), whose chats are its own. In a DM, the side the other is not.
+  const isGuest = (from) => String(from ?? '').startsWith('guest:');
+  const mine = (m) => (chat.kind === 'dm' ? (isGuest(chat.person?.id) ? m.from === 'operator' : isGuest(m.from)) : m.from === 'operator' || isGuest(m.from));
   const live = h('span', { class: 'live', title: 'live' });
   const titleEl = h('span', { class: 'grow' }, '…');
   const avatarEl = h('span', { class: 'avatar sm' });
   const badge = h('a', { class: 'btn badge', href: `#/work/${encodeURIComponent(chatId)}` });
+  const folder = h('a', { class: 'icon', href: folderHref(chatId), 'aria-label': 'Folder', title: 'Folder', hidden: true }, '📁');
   const list = h('div', { class: 'messages' });
   const pendingBox = h('div', {});
   const scroller = h('div', { class: 'scroll chat-scroll' }, list, pendingBox);
   const picker = h('input', { type: 'file', multiple: true, class: 'hidden' });
   const chips = h('div', { class: 'chips staged', hidden: true });
-  const box = composer({ key: `egpt-draft:${chatId}`, label: 'Message', onSend: send, above: chips,
+  let replying = null;   // the message the next text answers
+  const replyStrip = h('div', { class: 'ref replystrip', hidden: true });
+  const box = composer({ key: `egpt-draft:${chatId}`, label: 'Message', onSend: send, above: [replyStrip, chips],
     lead: h('label', { class: 'icon', 'aria-label': 'Attach a file', title: 'Attach a file' }, '📎', picker) });
   const bubbleOf = (n) => { for (let x = n; x && x !== list; x = x.parentNode) if (x.classList?.contains('bubble')) return x; return null; };
   const quoter = selectionQuoter({
@@ -42,22 +55,39 @@ export function chatView(chatId) {
     onQuote: (text) => box.add(`${asQuote(text)}\n\n`),
   });
   const menu = h('div', { class: 'pressmenu', hidden: true });
-  const pane = h('div', { class: 'reader-pane' }, scroller, quoter.button, menu);
-  const el = h('section', { class: 'view chat' }, header([avatarEl, titleEl, live], { back: '#/', actions: [badge] }), pane, box.el);
+  const pill = h('button', { type: 'button', class: 'newpill', hidden: true, onclick: () => { follow = null; stick = true; toBottom(); pill.hidden = true; } }, '↓ new');
+  const pane = h('div', { class: 'reader-pane' }, scroller, quoter.button, pill, menu);
+  const el = h('section', { class: 'view chat' }, header([avatarEl, titleEl, live], { back: '#/', actions: [folder, badge] }), pane, box.el);
 
   const shown = new Map();   // message id → { m, el }
-  let seq = 0, last = null, es = null, retry = null, fails = 0, gone = false, stick = true, queue = Promise.resolve();
-  let work = null, unbadge = null;   // the newest work message; the timer that ends its ✓
+  let seq = 0, last = null, es = null, retry = null, fails = 0, gone = false, stick = true, follow = null, auto = 0, queue = Promise.resolve();
+  let work = null, tick = null;   // what the badge says (chatWork's now()); its redraw while shown
   const foot = h('div', { class: 'workfoot', hidden: true });
   let footAt = null, footOpen = false;   // the being's last row; the items listed
   const staged = [];         // files picked, sent with the next Send
   const thumbs = new Map();  // a staged image → its object URL
   const uploaded = new Map();   // file id of an upload this view made → what was sent ({ file, text }), for a failed save
   const resent = new Set();     // file ids sent again
-  let viewer = null;
-  const toBottom = () => { scroller.scrollTop = scroller.scrollHeight; };
+  const audios = new Map();     // audio file id → its <audio>, reused by each redraw so playback goes on
+  const opened = new Set();     // message ids whose transcript is open
+  let viewer = null, links = null;   // links: the chat's folder paths (pathLinks), an operator's
+  const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  const setTop = (v) => { scroller.scrollTop = v; auto = scroller.scrollTop; stick = atBottom(); if (stick) pill.hidden = true; };
+  const toBottom = () => setTop(scroller.scrollHeight);
   const keep = () => { if (stick) toBottom(); };
-  scroller.addEventListener('scroll', () => { stick = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80; });
+  // A new being's message is followed down until its top reaches the viewport's top; then the reader reads on from its start.
+  const topOf = (row) => row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+  function followStep() {
+    const to = Math.min(scroller.scrollHeight - scroller.clientHeight, topOf(follow));
+    if (to > scroller.scrollTop) setTop(to);
+    if (topOf(follow) <= scroller.scrollTop) follow = null;
+  }
+  scroller.addEventListener('scroll', () => {
+    stick = atBottom();
+    if (stick) pill.hidden = true;
+    else if (scroller.scrollTop < auto - 1) follow = null;   // the reader moved it up, not us
+    auto = scroller.scrollTop;
+  });
 
   // Tap a file: an image opens in the viewer; markdown, text and HTML in the reader; any other the app downloads with its
   // token and opens; a browser follows the link (the cookie). Not saved yet (ready: false): processing…, until its edit.
@@ -81,6 +111,7 @@ export function chatView(chatId) {
       return h('div', { class: 'filecard' }, h('span', { class: 'fileicon' }, isImage(f.mime) ? '🖼️' : '📄'),
         h('span', { class: 'grow' }, h('span', { class: 'fname' }, f.name), h('span', { class: 'sub' }, 'processing…')));
     }
+    if (isAudio(f)) return h('div', { class: 'voice' }, player(f));
     if (isImage(f.mime)) {
       let tries = 0;
       const img = h('img', { src: href, alt: f.name, loading: 'lazy', onload: keep,
@@ -93,99 +124,162 @@ export function chatView(chatId) {
       h('span', { class: 'grow' }, h('span', { class: 'fname' }, f.name), h('span', { class: 'sub' }, `${size(f.size)} · ${f.mime}`)));
   }
 
-  // Held on a bubble with no selection: Quote message (the whole text, clipped) and Copy. The tap that ends the hold is
-  // not a click on what is under it.
-  let pressing = null, swallow = false;
-  const stopPress = () => { clearTimeout(pressing); pressing = null; };
+  function player(f) {
+    let a = audios.get(f.id);
+    if (a) return a;
+    a = h('audio', { controls: true, preload: 'none', src: fileUrl(f.id) });
+    a.addEventListener('play', () => { for (const o of audios.values()) if (o !== a && !o.paused) o.pause(); });
+    a.addEventListener('ended', () => {
+      const ms = [...shown.values()].map((x) => x.m);
+      const next = ms[ms.findIndex((x) => x.file?.id === f.id) + 1]?.file;
+      if (next && next.ready !== false && !next.failed && isAudio(next)) player(next).play()?.catch(showError);
+    });
+    audios.set(f.id, a);
+    return a;
+  }
+
+  // A hold on a bubble is the WebView's: it selects the word. Only a hold that ends with nothing selected opens the menu
+  // (the timer alone would race the native selection, and its menu covers the Quote button). The tap that ends it is not
+  // a click on what is under it.
+  let pressing = null, held = false, swallow = false;
+  const stopPress = () => { clearTimeout(pressing); pressing = null; held = false; };
   const closeMenu = () => { menu.hidden = true; document.removeEventListener('pointerdown', outside); };
   function outside(e) { if (!menu.contains(e.target)) closeMenu(); }
+  // Reactions (not in a door): your own again takes it off; one per person, so another replaces it.
+  const QUICK = ['👍', '👎', '❓', '❤️', '😂', '🙏'];
+  const mineOn = (m) => (m.reactions ?? []).filter((r) => mine({ from: r.by })).map((r) => r.emoji);
+  const reactTo = (m, emoji, on) => api(`${chatPath(chatId)}/messages/${encodeURIComponent(m.id)}/reactions`, { method: 'POST', body: { emoji, on } }).then((r) => upsert(r.message)).catch(showError);
+  const nameOf = (from) => (mine({ from }) ? 'You' : from);
+  const reply = (m) => {
+    replying = m;
+    const first = String(m.text ?? '').trim().split('\n')[0];
+    replyStrip.replaceChildren(h('span', { class: 'grow' }, `↩ ${nameOf(m.from)}: ${first || (m.file ? m.file.name : '')}`),
+      h('button', { type: 'button', class: 'x', 'aria-label': 'Cancel reply', onclick: () => { replying = null; replyStrip.hidden = true; } }, '✕'));
+    replyStrip.hidden = false;
+    box.input.focus();
+  };
   function offer(m) {
-    if (document.getSelection()?.toString().trim()) return;
-    swallow = true;
     const act = (f) => () => { closeMenu(); f(); };
+    const own = mineOn(m);
+    const pick = (e) => act(() => reactTo(m, e, !own.includes(e)));
+    const other = h('input', { class: 'emojiin', placeholder: 'emoji', maxlength: 16, 'aria-label': 'Other emoji',
+      onkeydown: (e) => { if (e.key === 'Enter' && other.value.trim()) pick(other.value.trim())(); } });
     menu.replaceChildren(
-      h('button', { type: 'button', onclick: act(() => box.add(`${asQuote(clip(m.text))}\n\n`)) }, 'Quote message'),
-      h('button', { type: 'button', onclick: act(() => (navigator.clipboard ? navigator.clipboard.writeText(m.text).catch(showError) : showError(new Error('Copy is not available here')))) }, 'Copy'));
+      ...(chat.conversation ? [] : [h('div', { class: 'reactrow' }, ...QUICK.map((e) => h('button', { type: 'button', class: own.includes(e) ? 'on' : '', onclick: pick(e) }, e)), other)]),
+      ...(chat.conversation ? [] : [h('button', { type: 'button', onclick: act(() => reply(m)) }, 'Reply')]),
+      ...(m.text ? [h('button', { type: 'button', onclick: act(() => box.add(`${asQuote(clip(m.text))}\n\n`)) }, 'Quote message'),
+        h('button', { type: 'button', onclick: act(() => (navigator.clipboard ? navigator.clipboard.writeText(m.text).catch(showError) : showError(new Error('Copy is not available here')))) }, 'Copy')] : []));
     menu.hidden = false;
     document.addEventListener('pointerdown', outside);
   }
   scroller.addEventListener('scroll', stopPress);
   function holdable(bubble, m) {
-    if (!m.text) return;
+    if (!m.text && chat.conversation) return;
     let at = null;
     bubble.addEventListener('pointerdown', (e) => {
       swallow = false;
       stopPress();
       if (e.button > 0) return;
       at = { x: e.clientX ?? 0, y: e.clientY ?? 0 };
-      pressing = setTimeout(() => { pressing = null; offer(m); }, PRESS_MS);
+      pressing = setTimeout(() => { pressing = null; held = true; }, PRESS_MS);
     });
-    bubble.addEventListener('pointermove', (e) => { if (pressing && Math.hypot((e.clientX ?? 0) - at.x, (e.clientY ?? 0) - at.y) > PRESS_SLOP) stopPress(); });
-    for (const t of ['pointerup', 'pointercancel']) bubble.addEventListener(t, stopPress);
+    bubble.addEventListener('pointermove', (e) => { if ((pressing || held) && Math.hypot((e.clientX ?? 0) - at.x, (e.clientY ?? 0) - at.y) > PRESS_SLOP) stopPress(); });
+    bubble.addEventListener('pointercancel', stopPress);
+    bubble.addEventListener('pointerup', () => {
+      const long = held;
+      stopPress();
+      if (long && !document.getSelection()?.toString().trim()) { swallow = true; offer(m); }
+    });
     bubble.addEventListener('click', (e) => { if (swallow) { swallow = false; e.preventDefault(); e.stopPropagation(); } }, true);
   }
 
+  // A bubble with text selected in it is not redrawn (an edit, a link found) until the selection goes: it would lose it.
+  const deferred = new Map();   // row → its message id
+  const selectedIn = (el) => {
+    const sel = document.getSelection?.();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+    for (let x = sel.getRangeAt(0).commonAncestorContainer; x; x = x.parentNode) if (x === el) return true;
+    return false;
+  };
+  const redrawDeferred = () => {
+    if (!deferred.size || document.getSelection?.()?.toString().trim()) return;
+    for (const [row, id] of [...deferred]) { deferred.delete(row); const at = shown.get(id); if (at?.el === row) fill(row, at.m); }
+  };
+  document.addEventListener('selectionchange', redrawDeferred);
   function fill(el, m) {
-    const mine = m.from === 'operator';
+    if (selectedIn(el)) { deferred.set(el, m.id); return; }
+    const own = mine(m);
+    const person = chat.conversation && !own && m.name ? m.name : null;
     const reacted = !!m.reactions?.length;
     el.classList.toggle('streaming', m.done === false);
     el.classList.toggle('reacted', reacted);
+    const q = m.reply_to;
     const bubble = h('div', { class: 'bubble' },
+      person ? h('div', { class: 'who' }, person) : null,
+      q ? h('div', { class: 'quoted' }, q.from ? h('span', { class: 'qwho' }, nameOf(q.from)) : null, q.text ?? '') : null,
       m.file ? fileView(m.file, () => fill(el, m)) : null,
-      m.text ? h('div', { class: 'md', html: renderMarkdown(m.text) }) : null,
-      h('div', { class: 'meta' }, m.note ? h('span', { class: 'tag' }, 'note') : null, m.edited ? 'edited · ' : null, hhmm(m.ts), m.done === false ? h('span', { class: 'dots' }, ' …') : null),
+      m.transcript && m.text ? h('button', { type: 'button', class: 'transcript', 'aria-expanded': String(opened.has(m.id)),
+        onclick: () => { if (!opened.delete(m.id)) opened.add(m.id); fill(el, m); keep(); } }, opened.has(m.id) ? 'transcript ▾' : 'transcript ▸') : null,
+      m.text && (!m.transcript || opened.has(m.id)) ? h('div', { class: 'md', html: links && !own ? links.html(m.text) : renderMarkdown(m.text) }) : null,
+      h('div', { class: 'meta' }, m.note ? h('span', { class: 'tag' }, 'note') : null, m.edited ? 'edited · ' : null, hhmm(m.ts), m.done === false ? h('span', { class: 'dots' }, ' …') : null,
+        m.text || !chat.conversation ? h('button', { type: 'button', class: 'more', 'aria-label': 'Message options', onclick: () => offer(m) }, '⋯') : null),
       el === footAt ? foot : null,
-      reacted ? h('div', { class: 'reactions' }, m.reactions.map((r) => h('span', { class: 'reaction', title: r.by }, r.emoji))) : null);
+      reacted ? h('div', { class: 'reactions' }, m.reactions.map((r) => h('span', { class: `reaction${mine({ from: r.by }) ? ' mine' : ''}`, title: r.by, ...(mine({ from: r.by }) && !chat.conversation ? { onclick: () => reactTo(m, r.emoji, false) } : {}) }, r.emoji))) : null);
     holdable(bubble, m);
-    el.replaceChildren(...(mine ? [] : [h('span', { class: 'avatar' }, (m.emoji ?? chat.emoji) || '•')]), bubble);
+    el.replaceChildren(...(own ? [] : [h('span', { class: 'avatar' }, (m.emoji ?? (person ? person.slice(0, 1).toUpperCase() : chat.emoji)) || '•')]), bubble);
+    if (links && !own && m.text && m.done !== false) {
+      links.look(m.text).then((more) => { const at = shown.get(m.id); if (more && !gone && at?.el === el) fill(el, at.m); });
+    }
   }
 
-  // ⚙️ n running, or ✓ for JUST_MS once it finished; else nothing.
+  // ⚙️ n running, or what finished (✓ done) for JUST_MS; else nothing. Redrawn every 30 s while shown: minutes, expiry.
   function drawBadge() {
-    clearTimeout(unbadge);
-    const w = work?.work;
-    const running = w?.state === 'running' ? (w.items ?? []).filter((x) => x.state === 'running').length : 0;
-    const left = w && w.state !== 'running' ? work.ts + JUST_MS - Date.now() : 0;
-    badge.textContent = running ? `⚙️ ${running} running` : `✓ ${w?.state ?? ''}`;
-    badge.hidden = !running && left <= 0;
-    if (!running && left > 0) unbadge = setTimeout(drawBadge, left);
+    clearTimeout(tick);
+    work = jobs.now();
+    const s = settled(work.recent);
+    badge.textContent = work.running.length ? `${MARK.running} ${work.running.length} running` : `${MARK[s]} ${s}`;
+    badge.hidden = !work.running.length && !work.recent.length;
+    if (!badge.hidden) tick = setTimeout(drawBadge, 30_000);
     drawFoot();
   }
-  // As the badge: ⚙️ n running · the longest's minutes, or ✓ done: its titles (◦ ended); a tap lists every item.
+  // As the badge: ⚙️ n running · the longest's minutes, or ✓ done: the titles; a tap lists them, running first.
   function drawFoot() {
     foot.hidden = badge.hidden;
     if (foot.hidden) return;
-    const w = work.work, items = w.items ?? [];
-    const running = items.filter((x) => x.state === 'running');
-    const titles = items.filter((x) => x.state === w.state).map((x) => x.title).join(', ');
-    const said = w.state === 'running'
-      ? `${MARK.running} ${running.length} running${running.length ? ` · ${Math.max(...running.map((x) => x.minutes ?? 0))} min` : ''}`
-      : `${MARK[w.state] ?? '◦'} ${w.state}${titles ? `: ${titles}` : ''}`;
+    const { running, recent } = work, t = Date.now(), s = settled(recent);
+    const said = running.length
+      ? `${MARK.running} ${running.length} running · ${Math.max(...running.map((x) => minutesOf(x, t)))} min`
+      : `${MARK[s]} ${s}: ${recent.map((x) => x.title).join(', ')}`;
     foot.replaceChildren(h('button', { type: 'button', class: 'worksum', 'aria-expanded': String(footOpen), onclick: () => { footOpen = !footOpen; drawFoot(); keep(); } }, said),
-      ...(footOpen ? [h('ul', { class: 'workitems' }, items.map((x) => h('li', {}, `${MARK[x.state] ?? '◦'} ${x.title} · ${x.state} · ${x.minutes ?? 0} min`)))] : []));
+      ...(footOpen ? [h('ul', { class: 'workitems' }, [...running, ...recent].map((x) => h('li', {}, `${MARK[x.state] ?? '◦'} ${x.title} · ${x.state} · ${minutesOf(x, t)} min`)))] : []));
   }
+  const jobs = chatWork(() => chat, drawBadge);
   drawBadge();
 
   // A message new (appended, under its day) or known (redrawn in place: an edit, a stream's update, its settling).
   function upsert(m) {
-    if (m.kind === 'work') {
-      if (!work || m.seq >= work.seq) { work = m; drawBadge(); }
-      return;
-    }
+    if (m.kind === 'work') return;
     const had = shown.get(m.id);
     if (had && m.seq < had.m.seq) return;   // an older copy (a POST's answer after its edit came)
-    if (had) { had.m = m; fill(had.el, m); return keep(); }
+    if (had) {
+      had.m = m; fill(had.el, m);
+      if (follow) followStep();
+      else if (stick) toBottom();
+      else pill.hidden = false;
+      return;
+    }
     let cont = false;
     if (!last || dayKey(last.ts) !== dayKey(m.ts)) list.append(h('div', { class: 'day' }, h('span', {}, dayLabel(m.ts))));
     else cont = last.from === m.from && m.ts - last.ts < GROUP_MS;
-    const row = h('div', { class: `msg ${m.from === 'operator' ? 'mine' : 'theirs'}${cont ? ' cont' : ''}` });
-    if (m.from !== 'operator') footAt = row;
+    const row = h('div', { class: `msg ${mine(m) ? 'mine' : 'theirs'}${cont ? ' cont' : ''}` });
+    if (!mine(m)) footAt = row;
     fill(row, m);
     list.append(row);
     shown.set(m.id, { m, el: row });
     last = m;
-    if (m.from === 'operator') stick = true;
-    keep();
+    if (mine(m)) { stick = true; follow = null; toBottom(); }
+    else if (stick) { follow = row; followStep(); }
+    else pill.hidden = false;
   }
 
   function connect() {
@@ -270,7 +364,11 @@ export function chatView(chatId) {
     files.forEach(release);
     const text = box.take();
     drawChips();
-    if (!files.length) deliver({ text, id: newId() });
+    if (!files.length) {
+      deliver({ text, id: newId(), reply: replying?.id });
+      replying = null;
+      replyStrip.hidden = true;
+    }
     const batch = files.length > 1 ? newId() : null;
     files.forEach((file, i) => deliver({ file, text: i === 0 && text.trim() ? text : '', id: newId(), batch: batch && { id: batch, count: files.length, index: i } }));
   }
@@ -285,6 +383,7 @@ export function chatView(chatId) {
       h('div', { class: 'meta' }, status, acts)));
     pendingBox.append(row);
     stick = true;
+    follow = null;
     toBottom();
     const attempt = async () => {
       row.classList.remove('failed');
@@ -294,7 +393,7 @@ export function chatView(chatId) {
         if (p.file && p.file.size > MAX_FILE_BYTES) throw new ApiError(413, `${p.file.name} is ${size(p.file.size)}; the node takes up to ${size(MAX_FILE_BYTES)}`);
         const { message } = p.file
           ? await upload(chatId, p.file, p.text, p.id, p.batch)
-          : await sendText(chatId, p.text, p.id);
+          : await sendText(chatId, p.text, p.id, p.reply);
         row.remove();
         box.settled(p.text);
         if (p.file && message.file) uploaded.set(message.file.id, { file: p.file, text: p.text });
@@ -319,17 +418,21 @@ export function chatView(chatId) {
     try { const v = sessionStorage.getItem(scrollKey); sessionStorage.removeItem(scrollKey); return v == null ? null : Number(v); } catch (e) { showError(e); return null; }
   }
   function keepScroll() {
-    try { if (!stick && /^#\/view\//.test(location.hash)) sessionStorage.setItem(scrollKey, String(scroller.scrollTop)); } catch (e) { showError(e); }
+    try { if (!stick && /^#\/(?:view|folder|file)\//.test(location.hash)) sessionStorage.setItem(scrollKey, String(scroller.scrollTop)); } catch (e) { showError(e); }
   }
 
   (async () => {
     try {
-      const [chats, first] = await Promise.all([api('chats'), api(`${chatPath(chatId)}/messages?since=0`)]);
+      const [chats, first, status] = await Promise.all([api('chats'), api(`${chatPath(chatId)}/messages?since=0`), api('status').catch(() => null)]);
       if (gone) return;
       chat = chats.find((c) => c.id === chatId) ?? chat;
+      if (chat.kind !== 'dm' && status?.you?.role !== 'guest') { folder.hidden = false; links = pathLinks(chatId); }
       titleEl.textContent = chat.title ?? chatId;
       avatarEl.textContent = chat.emoji || '•';
+      if (chat.read_only) box.el.replaceChildren(h('div', { class: 'readonly' }, `Read-only: ${chat.read_only}`));
+      drawBadge();
       for (const m of first.messages) upsert(m);
+      follow = null;
       seq = first.seq;
       const back = scrolled();
       if (back == null) toBottom();
@@ -344,8 +447,8 @@ export function chatView(chatId) {
     onResize: keep,
     dispose() {
       keepScroll();
-      gone = true; clearTimeout(retry); clearTimeout(unbadge); es?.close(); es = null; document.removeEventListener('visibilitychange', onShow);
-      stopPress(); closeMenu(); quoter.dispose();
+      gone = true; clearTimeout(retry); clearTimeout(tick); jobs.stop(); es?.close(); es = null; document.removeEventListener('visibilitychange', onShow);
+      stopPress(); closeMenu(); quoter.dispose(); document.removeEventListener('selectionchange', redrawDeferred);
       box.dispose();
       viewer?.dispose();
       staged.forEach(release);

@@ -23,8 +23,9 @@ import { startTelegramBridge, readTelegramToken, isTelegramChatId, topicGroupOf 
 import { startHttpBridge, isHttpChatId, httpClientOf, renderTopicTitle, chatboxesOf, identityModeOf, json as httpJson, readBody as httpReadBody } from '../bridges/http.mjs';
 import { AYDE_USERS_FILE } from '../bridges/http-ayde.mjs';
 import { createSecretSessions, createSecretsPage, createSecretsDoor, createSecretLink, secretScreens } from '../bridges/http-secrets.mjs';
-import { startAppBridge, isAppChatId, APP_PREFIX } from '../bridges/app.mjs';
+import { startAppBridge, isAppChatId, appChatOf, guestChatId } from '../bridges/app.mjs';
 import { createAppDevices } from '../bridges/app-devices.mjs';
+import { createAppPhone } from '../bridges/app-phone.mjs';
 import { shellTokenFrom } from '../shell/auth.mjs';
 import { readSecret, SHELL_TOKEN_FILE } from '../secrets.mjs';
 // THE MOUTH LINK (operator 2026-09-05): the peer spine holding the OTHER Beeper account, the
@@ -53,14 +54,16 @@ import { reapPort } from '../tools/reap-port.mjs';
 // (tests/beeper-whoami.test.mjs): GET /v1/accounts with a candidate's OWN token. Imported, never
 // re-implemented — a second probe here would be a second thing to get wrong about what a 401 means.
 import { probe as probeBeeperEndpoint } from '../tools/beeper-whoami.mjs';
+import { entityOfFolder } from './box-as.mjs';
 import { Room, CONVERSATIONS_ROOT, ROOMS_ROOT, AGENTS_ROOT, HEARTBEATS_DIR, CHAT_MEMBER_KINDS } from '../room-core.mjs';
 import { loadAdapterModule } from '../adapters/registry.mjs';
 import {
   CONV_YAML_PATH, readState as readConvState, writeState as writeConvState, slugDir, getContact, residentsOf, answersIn, resolveTarget, MSG_SKIP_SURFACES, conversationPathOf, LOBBY_SLUG, fixedSlugFor,
-  aliasMouthInfo, setAliasMouthChat, mutateState, moveChatId, isForkEntry, aliasContact, getBeing, recentContacts, sanitizeSlug,
+  aliasMouthInfo, setAliasMouthChat, mutateState, moveChatId, isForkEntry, aliasContact, getBeing, recentContacts, sanitizeSlug, statsSettled,
 } from '../conversations-state.mjs';
 import { createStopGuard, STOP_FILE, stopFilePresent, writeStopFile, anyChannel, pauseNotice, normalizeLine } from '../stop-guard.mjs';
 import { createFloodBan } from '../flood-ban.mjs';
+import { createBanLimb } from './ban-limb.mjs';
 import { createSendGuard, loopGuardConfig, inboundOverrideOf, legacyEntryCount } from '../loop-guard.mjs';
 import { CLEAN_EXIT_CODE, UPGRADE_EXIT_CODE, UPGRADE_FULL_EXIT_CODE, respawnsOf, runMigrationsChild } from '../daemon-runtime.mjs';
 
@@ -73,7 +76,7 @@ import { createGating, resolveMode } from './gating.mjs';
 // createRouter + THE wake vocabulary. wakeTokens is the ONE rule for "which @tokens address this
 // agent" (declared `handles:`, else the map key) — imported, not re-implemented, so the persona
 // wake set boot hands the ports and the router's own @token scan can never disagree again.
-import { createRouter, wakeTokens, voiceWakeTokens, fallbackWake, strangerAgentFor, addressableTokens, agentsInChat, STRANGER_SEED, configWarnings, isLocalAgent, ownersOf, adminChatIdsOf, isOwner, mayWake } from './router.mjs';
+import { createRouter, wakeTokens, voiceWakeTokens, fallbackWake, strangerAgentFor, addressableTokens, agentsInChat, STRANGER_SEED, GUEST_SEED, configWarnings, isLocalAgent, ownersOf, adminChatIdsOf, isOwner, mayWake } from './router.mjs';
 import { createTranscript } from './transcript.mjs';
 // createSender: the reply path. makeOutbound: the ONE answer to "which connection does this
 // outbound go out on" (sender.mjs's header), asked by makePeerMouth below rather than copied.
@@ -392,6 +395,10 @@ export function makePeerMouth({ peer, bridge, bridgeOf = null, owns = () => fals
   // once is the difference between an operator finding out and an operator reading it per reply.
   const toldAboutIdentity = new Set();
   const homeOf = new Map();   // the mouth's room id -> the chat route() was asked about
+  // A chat's standing answer (its room, or no room) is said when it first comes or changes, not on every send: the train
+  // routes each frame (kg 2026-12-04: 226 lines in 7 min).
+  const said = new Map();     // short chat id -> the last such line
+  const once = (short, line) => { if (said.get(short) !== line) { said.set(short, line); onLog(line); } };
 
   // THE LOCAL TRANSLATION, whole. Returns the mouth's OWN room for this chat, or null — and null
   // always means "the connection holding the chat says this reply", which is what the caller then
@@ -409,7 +416,7 @@ export function makePeerMouth({ peer, bridge, bridgeOf = null, owns = () => fals
     let aliasInfo = null;
     if (mouthRoomFor) { try { aliasInfo = await mouthRoomFor(short); } catch (e) { onLog(`could not read the stored mouth room for ${short} — deriving it live: ${e?.message ?? e}`); } }
     if (aliasInfo?.mouthChat) {
-      onLog(`${short} is ${shortChatId(aliasInfo.mouthChat)} on '${here.name}' — the mouth says this reply, in its STORED room`);
+      once(short, `${short} is ${shortChatId(aliasInfo.mouthChat)} on '${here.name}' — the mouth says this reply, in its STORED room`);
       return { connection: here.name, home: here.home, bridge: here.bridge, chatId: aliasInfo.mouthChat };
     }
     // WHO THE MOUTH IS, MEASURED, not declared: the phone identity its install reports for itself
@@ -435,7 +442,7 @@ export function makePeerMouth({ peer, bridge, bridgeOf = null, owns = () => fals
       if (present === true) break;
     }
     if (present !== true) {
-      onLog(`'${here.name}' is not a member of ${short}${present == null ? ' (its roster could not be read, which is treated the same way)' : ''} — there is no room on that account to translate to, so '${here.home}' says this reply`);
+      once(short, `'${here.name}' is not a member of ${short}${present == null ? ' (its roster could not be read, which is treated the same way)' : ''} — there is no room on that account to translate to, so '${here.home}' says this reply`);
       return null;
     }
     let raw = null;
@@ -510,7 +517,7 @@ export function makePeerMouth({ peer, bridge, bridgeOf = null, owns = () => fals
     // alias that lacked it) so the next reply — and every one after a restart — takes the STORED path
     // above instead of re-deriving. The write is best-effort and no-ops when unchanged.
     if (aliasInfo?.isAlias && rememberMouthRoom) { try { await rememberMouthRoom(short, found.chatId); } catch (e) { onLog(`could not persist the mouth room for ${short}: ${e?.message ?? e}`); } }
-    onLog(`${short} on '${here.home}' is ${shortChatId(found.chatId)} on '${here.name}' — the mouth says this reply, in its own room`);
+    once(short, `${short} on '${here.home}' is ${shortChatId(found.chatId)} on '${here.name}' — the mouth says this reply, in its own room`);
     return { connection: here.name, home: here.home, bridge: here.bridge, chatId: found.chatId };
   };
 
@@ -530,7 +537,7 @@ export function makePeerMouth({ peer, bridge, bridgeOf = null, owns = () => fals
     const want = String(msgKey ?? '').trim();
     if (!want) return { ok: false, reason: 'no-key', detail: 'the message carries no cross-account key' };
     const seen = findMessageByKey(on?.recentMessages?.(chatId) ?? [], want, timestamp);
-    if (seen.reason !== 'no-match' || !on?.awaitMessage) return seen;   // found, or twins no wait can tell apart
+    if (seen.reason !== 'no-match' || !on?.awaitMessage || !wait) return seen;   // found, or twins no wait can tell apart
     const m = await Promise.resolve(on.awaitMessage(chatId, (x) => findMessageByKey([x], want, timestamp).ok, wait)).catch(() => null);
     return m?.id != null ? { ok: true, msgId: String(m.id) } : { ...seen, detail: `${seen.detail}, nor did it arrive within ${wait}ms` };
   };
@@ -753,6 +760,27 @@ export function createHeartbeatBoxRunner({ loadState, sandboxedOf, getConfig, sp
       beingLink: beingLink?.forBeing({ being: name, surface, slug: ns.slice(surface.length + 1), boxed: true }),
     });
   };
+}
+
+// BOX AS'S TARGET (operator 2026-12-08, src/spine/box-as.mjs): the launch parameters of the conversation whose folder
+// a being's box_as names. The folder must BE a registered conversation folder whose resident beings all resolve boxed
+// (boxedConversationFor, the heartbeat rule); its grants are the union of those beings' own allowed_paths
+// (brain.boxGrantsOf - what a turn there hands the launcher), a writable grant winning over a read-only one. THROWS
+// with the reason, which is logged as the refusal.
+export async function boxAsTargetFor({ folder, loadState, brain, getConfig, onLog = () => {} }) {
+  const ns = entityOfFolder(folder, { conversationsRoot: CONVERSATIONS_ROOT, roomsRoot: ROOMS_ROOT, agentsRoot: AGENTS_ROOT });
+  if (!ns) throw new Error('that path is not a conversation folder of this node');
+  const state = await loadState();
+  const target = await boxedConversationFor(state, ns, (being, ev) => brain.sandboxed(being, ev));
+  const slug = ns.slice(target.surface.length + 1);
+  if (slugDir(target.surface, slug) !== folder) throw new Error('that path is not a conversation folder of this node');
+  const writable = new Set(), readOnly = new Set();
+  for (const being of residentsOf(getContact(state, target.surface, target.chatId)?.entry)) {
+    const g = await brain.boxGrantsOf(being, target);
+    for (const p of g.writable ?? []) writable.add(p);
+    for (const p of g.readOnly ?? []) readOnly.add(p);
+  }
+  return { folder, writable: [...writable], readOnly: [...readOnly].filter((p) => !writable.has(p)), readMounts: globalReadPathsOf(getConfig()?.global_read_paths, onLog) };
 }
 
 // Enumerate the entity folders: conversations/<surface>/<slug>/, rooms/<slug>/ and
@@ -2178,13 +2206,21 @@ export async function boot({
   // and by /unban + /bans. The bridge keys bans on the RAW account id it holds; the facade folds
   // it to the canonical surface (surfaceOf, the SAME fold isAllowedUser uses below) so a ban the
   // ear created is clearable by /unban on the spine's folded ev.surface. In-memory: a restart
-  // re-arms detection, same as the loop guard.
+  // re-arms the media counts, same as the loop guard; the BANS themselves persist in state/bans.json.
   const floodBan = createFloodBan({
+    file: join(EGPT_HOME, 'state', 'bans.json'),
     count: Number.isFinite(cfg.media_flood?.count) ? cfg.media_flood.count : 5,
     windowMs: Number.isFinite(cfg.media_flood?.window_ms) ? cfg.media_flood.window_ms : 20_000,
     cooldownMs: Number.isFinite(cfg.media_flood?.cooldown_ms) ? cfg.media_flood.cooldown_ms : 600_000,
     neverBan: Array.isArray(cfg.media_flood?.never_ban) ? cfg.media_flood.never_ban : [],
     onLog: (m) => log.line?.(`[media-flood] ${m}`),
+  });
+  // /ban's memory of who said each recent line, and the limb itself (src/spine/ban-limb.mjs); say/own accounts resolve late (logToGroup is below).
+  const banLimb = createBanLimb({
+    floodBan,
+    wasSentByUs: (chatId, msgId, being) => !!rawBridgeOf(being, chatId)?.wasSentByUs?.(chatId, msgId),
+    ownAccounts: () => Object.values(beeperBlockOf(getConfig()) ?? {}).flatMap((x) => [x?.phone, x?.account]).filter(Boolean),
+    say: (text) => { log.line?.(`[ban] ${text}`); Promise.resolve().then(() => logToGroup(text)).catch(() => {}); },
   });
   const floodBanForBridge = {
     isBanned: (network, chatId, senderId) => floodBan.isBanned(surfaceOf(network), chatId, senderId),
@@ -2324,6 +2360,9 @@ export async function boot({
   // A confirmed session and every save post a line to log_to_group: the name, never the value.
   const onSecret = (a) => { const line = logMsg(a.action === 'opened' ? 'secret_opened' : 'secret_changed', a); if (line) Promise.resolve(logToGroup(line)).catch(() => {}); };
   const secretLinkEnds = (s, n) => secretLink.ended(s, n);   // secretLink is made below, once the limb is
+  // A chat's group folder for its secrets: the folder a turn of that chat runs in (the contact's slug; a Telegram topic, a /split and a
+  // /join room share their group's slug), read from the registry on each request so a folder rename is followed. Never creates one.
+  const secretChatFolder = async ({ surface, chatId }) => { const c = getContact(await _loadState(), surface, chatId); return c?.slug ? slugDir(surface, c.slug) : null; };
   const secretSessions = createSecretSessions({ now, onOpened: (s) => onSecret({ action: 'opened', who: s.who }), onEnd: secretLinkEnds });
   const httpPort = await (async () => {
     const block = cfg.limbs?.http;
@@ -2460,7 +2499,7 @@ ${more}`, 'utf8');
             done(`${how}${stderr ? `: ${String(stderr).slice(0, 200)}` : ''}`);
           });
           child.stdin?.on('error', () => {});
-          child.stdin?.end(JSON.stringify({ folder, chat_id: chatId, client, claims: identity?.claims ?? null }));
+          child.stdin?.end(JSON.stringify({ folder, chat_id: chatId, client, claims: identity?.claims ?? null, identity_token: identity?.token ?? null }));
         });
         if (why) {
           const being = c.being;
@@ -2503,6 +2542,7 @@ ${more}`, 'utf8');
       aydeUsers: () => readSecret(EGPT_HOME, AYDE_USERS_FILE).token,
       aydeRegistry: _loadState,
       secretSessions,
+      secretChatFolder,
       onSecret,
       beforeLine,
       onEnd,
@@ -2528,15 +2568,31 @@ ${more}`, 'utf8');
     return { key, handle, name: labelOf(key) || handle, emoji: bodyEmojiOf(key) };
   };
   // A DOOR (API v0.3): an app chat that is an alias of one of this node's conversations (a /join room's shape), held in
-  // that conversation's own bucket, so its lines (entering as that surface's) share its folder and being thread.
-  // A door's { surface, conversation, title } now, or null.
+  // that conversation's own bucket: its folder. Since v1.3 (operator 2026-12-04, option B) the app is a client of that chat:
+  // the door shows its transcript, and the operator's lines there are posted in it as his (doorSend, below).
+  // A door's { surface, to (the chat), conversation, title } now, or null.
   const appDoorOf = (state, chatId) => {
     for (const [surface, bucket] of Object.entries(state?.contacts ?? {})) {
       const to = bucket?.[chatId]?.aliasOf;
-      if (to && bucket[to]) return { surface, conversation: `${surface}/${to}`, title: bucket[to].pushedName || bucket[to].slug };
+      if (to && bucket[to]) return { surface, to, conversation: `${surface}/${to}`, title: bucket[to].pushedName || bucket[to].slug };
     }
     return null;
   };
+  // Why a door takes no line, or null. The operator posts through his own Beeper account (/send's path), so not into a chat
+  // a limb holds — a Telegram bot's chat (operator 2026-12-04: "telegram over beeper, avoid the telegram bot"; a Beeper
+  // Telegram chat carries no Telegram chat id to find it by), a chatbox's — nor where the ear does not hear what it posts.
+  const appDoorReadOnly = ({ surface, to }) => {
+    if (isTelegramChatId(to)) return 'a Telegram bot chat: Beeper\'s Telegram chats carry no Telegram chat id to match it by, so the app cannot post here as you';
+    if (isHttpChatId(to)) return 'a chatbox visitor\'s chat: no account of yours is in it';
+    const heard = endpointFor(inboundConnections[0] ?? null).networks;
+    if (heard && !heard.some((n) => surface.startsWith(n.toLowerCase()))) return `this node's Beeper does not listen to ${surface} (its connection's networks:), so what you post here would not come back`;
+    return null;
+  };
+  const appDoorNow = async (chatId) => {
+    const at = appDoorOf(await _loadState(), chatId);
+    return at && { ...at, transcript: await contacts.transcriptPathOf(at.surface, at.to), readOnly: appDoorReadOnly(at) };
+  };
+  let appRecorded = () => {}, appReacted = () => {};
   // What a door may open for a being: the conversations it is resident in (any, for a being pinned to one instance by
   // scope:, which its handle wakes anywhere) and not off, newest transcript first. Not the
   // app's own chats, the console's rooms, a pinned being's own conversation, or a /split (another thread in its parent's folder).
@@ -2556,15 +2612,23 @@ ${more}`, 'utf8');
     };
   };
   // The node's background work and heartbeats for an operator's app (API v0.7): the registry's (background.mjs) and the
-  // heartbeat loader's, each chat named from the contacts registry, each being by its handle.
+  // heartbeat loader's, each chat named from the contacts registry, each being by its handle. pinned: the being is one
+  // instance everywhere (scope:), so its task's chat is only where it was last addressed; every chat of it has the task.
   const appHandle = (key) => (key ? appBeingOf(key)?.handle ?? key : null);
-  const appWorkItem = (state, x) => ({ ...x, being: appHandle(x.being), chat: { ...x.chat, title: x.chat.title ?? getContact(state, x.chat.surface, x.chat.id)?.entry?.pushedName ?? null } });
+  const appWorkItem = (state, x) => ({ ...x, being: appHandle(x.being), chat: { ...x.chat, title: x.chat.title ?? getContact(state, x.chat.surface, x.chat.id)?.entry?.pushedName ?? null }, ...(x.being && scopePinOf(x.being, getConfig()) ? { pinned: true } : {}) });
   const appBeat = (state, { ns, being, ...b }) => {
     const at = ns ? chatIdForEntity(state, ns) : null, slug = ns?.slice(ns.indexOf('/') + 1);
     const chat = !ns ? null : at ? { surface: at.surface, id: at.chatId, title: getContact(state, at.surface, at.chatId)?.entry?.pushedName ?? slug } : { surface: ns.slice(0, ns.indexOf('/')), id: null, title: slug };
     return { ...b, chat, being: appHandle(being) };
   };
   let appWorkChanged = () => {};
+  // The operator's phone (API v1.1): its notifications enter app:phone; a being in limbs.app.phone.beings (live config, by key
+  // or handle) may ask it through the being link.
+  const appPhoneKey = (w) => appBeingOf(w)?.key ?? String(w ?? '').toLowerCase();
+  const appPhone = appDevices ? createAppPhone({
+    auditPath: join(EGPT_HOME, 'state', 'phone-audit.jsonl'), now, log: (m) => alog(`phone: ${m}`),
+    allowed: (being) => { const list = getConfig().limbs?.app?.phone?.beings; return Array.isArray(list) && list.some((w) => appPhoneKey(w) === appPhoneKey(being)); },
+  }) : null;
   const appPort = appDevices && await (async () => {
     const port = await createBeeperBridgePort({
       ...sharedBridgeOpts,
@@ -2572,6 +2636,17 @@ ${more}`, 'utf8');
       node: () => ({ name: node_name, version: EGPT_VERSION }),
       status: appStatus,
       beingOf: appBeingOf,
+      // Every being here; for a guest, those that take it (router.mayWake: its id or guest:* named, never '*'), asked as
+      // its line in its own chat with that being would be.
+      beingsFor: async (guest) => {
+        const local = Object.entries(agents()).filter(([k, a]) => isLocalAgent(k, a));
+        if (guest == null) return local.map(([k]) => appBeingOf(k));
+        const state = await _loadState(), config = getConfig();
+        return local.filter(([k, a]) => {
+          const chatId = guestChatId(guest, k);
+          return mayWake(k, a, { surface: 'app', chatId, senderId: guest }, { state, config, seed: strangerSeedOf({ surface: 'app', chatId })?.agents?.[k] ?? null });
+        }).map(([k]) => appBeingOf(k));
+      },
       onChat: async ({ chatId, chatName }) => {
         if (!await contacts.resolve('app', chatId, { chatName, seed: strangerSeedOf({ surface: 'app', chatId }) })) throw new Error(`${chatId}: no conversation folder`);
       },
@@ -2587,13 +2662,40 @@ ${more}`, 'utf8');
           await _writeState(aliasContact(state, at.surface, chatId, to, { transcript: sanitizeSlug(`${appBeingOf(being).handle}.${at.title}`) }));
           alog(`door ${chatId}: an alias of ${conversation}`);
         });
-        return { surface: at.surface, conversation, title: at.title };
+        return appDoorNow(chatId);
       },
-      doorOf: async (chatId) => appDoorOf(await _loadState(), chatId),
+      doorOf: appDoorNow,
+      transcripts: { read: (path) => (io.readFile ?? readFile)(path, 'utf8').catch(() => null), onRecord: (fn) => { appRecorded = fn; } },
+      onReacted: (fn) => { appReacted = fn; },   // the spine's marks and acks (turns, /react), on a door's lines
+      // A door's line or file: posted in its chat as the operator — /send's own path (commands sendToOriginal: the primary
+      // connection's send, unsigned), not kept as this node's own (own: false): the ear takes it as his line, as if he had
+      // typed it there (operator 2026-12-04).
+      doorSend: async ({ chatId, text, file }) => {
+        const at = appDoorOf(await _loadState(), chatId);
+        const why = at ? appDoorReadOnly(at) : 'no such door';
+        if (why) throw new Error(why);
+        const on = postBridgeFor('primary');
+        const opts = { skipSignature: true, own: false };
+        const r = file ? await on.sendMedia(at.to, file, { ...opts, caption: text || null }) : await on.send(at.to, text, opts);
+        if (!r) throw new Error(on.sendFailure?.(at.to) ?? 'the send failed');
+        return { id: (await r.confirmedId) ?? null };
+      },
+      timeZone: transcriptTimeZone,
+      roomOf: async (chat) => {
+        const at = scopePinOf(chat.being, getConfig());
+        if (!at || !['agent', 'room'].includes(at.surface)) return null;
+        return { surface: at.surface, slug: at.chatId, dir: Room.forChat(at.surface, at.chatId).baseDir() };
+      },
       folderOf: async (chatId) => {
         const surface = appDoorOf(await _loadState(), chatId)?.surface ?? 'app';
         const slug = await contacts.resolve(surface, chatId);
         return slug ? slugDir(surface, slug) : null;
+      },
+      // A conversation as /app/conversations names it, <surface>/<chat id>: its folder and name, if the registry has it.
+      conversationFolder: async (conversation) => {
+        const at = String(conversation).indexOf('/');
+        const c = at > 0 ? getContact(await _loadState(), conversation.slice(0, at), conversation.slice(at + 1)) : null;
+        return c?.slug ? { dir: slugDir(c.surface, c.slug), title: c.entry.pushedName || c.slug } : null;
       },
       nodeWork: {
         list: async () => { const state = await _loadState(); return (background?.work() ?? []).map((x) => appWorkItem(state, x)); },
@@ -2607,7 +2709,10 @@ ${more}`, 'utf8');
         },
       },
       apkDir: appBlock.apk_dir ? (isAbsolute(String(appBlock.apk_dir)) ? String(appBlock.apk_dir) : join(EGPT_HOME, String(appBlock.apk_dir))) : null,
+      notesDir: join(EGPT_HOME, 'notes'),
+      phone: appPhone,
       operatorName: appBlock.operator_name,
+      rate: appBlock.rate,
       onLog: alog,
     }, { start: startAppBridge });
     // beingAccount: the app shows the being itself, so a reaction there is the being's (the emoji train, the steer ack).
@@ -2623,7 +2728,7 @@ ${more}`, 'utf8');
   // /<handle> secret: with limbs.http.public_url the http limb serves the page; else a cloudflared quick tunnel (the browser
   // screens' tools/screen-tunnel.mjs, its own state dir) to THE DOOR, a loopback listener that serves nothing but /secret/…
   const secretLog = (m) => log.line?.(`[secrets] ${m}`);
-  const secretDoor = createSecretsDoor({ page: createSecretsPage({ home: EGPT_HOME, sessions: secretSessions, base: '/', json: httpJson, readBody: httpReadBody, audit: onSecret, now, log: secretLog }), json: httpJson });
+  const secretDoor = createSecretsDoor({ page: createSecretsPage({ home: EGPT_HOME, sessions: secretSessions, chatFolder: secretChatFolder, base: '/', json: httpJson, readBody: httpReadBody, audit: onSecret, now, log: secretLog }), json: httpJson });
   const secretLink = createSecretLink({
     sessions: secretSessions, door: secretDoor, httpLimb: () => !!httpPort,
     tunnel: createScreenTunnel({ egptHome: EGPT_HOME, stateDir: 'secret-link', screens: secretScreens({ door: secretDoor, sessions: secretSessions }), graceMs: 10_000, idleMs: 60_000, log: secretLog }),
@@ -3116,6 +3221,7 @@ ${more}`, 'utf8');
     resolveConfig: configResolver.configFor,   // privileged_browser, per conversation
     nativeWebSocket: cfg.shell?.being_native_websocket !== false,
     remotes: () => readRemoteBeings(getConfig()),   // remote_beings: beings on other nodes, over ssh
+    phone: appPhone && ((who, cap, args) => appPhone.ask({ being: who.being, cap, args })),   // phone <cap>: limbs.app.phone.beings
     onLog: (m) => log.line?.(`[being] ${m}`),
   });
 
@@ -3352,9 +3458,16 @@ ${more}`, 'utf8');
   // A chatbox session's is its client's being, which any visitor may wake there (allowed_users), and
   // no public commands (commands read it, a line earlier too). With a team topic it is `mention`: the
   // visitor's every line addresses it (http.mjs replyToBeing), the team's only when they name it.
-  // An app chat's (app:<being>) is its being, on.
+  // An app chat's (app:<being>) is its being, on. A guest's (API v1.0) too, held to its folder (reader, sandboxed: the
+  // box once its level is raised), no public commands; a DM's: every being so held, none its owner.
   const strangerSeedOf = (ev) => {
-    if (ev?.surface === 'app') { const b = appBeingOf(String(ev.chatId ?? '').slice(APP_PREFIX.length)); return b ? { agents: { [b.key]: { ...STRANGER_SEED } } } : null; }
+    if (ev?.surface === 'app') {
+      const at = appChatOf(ev.chatId);
+      if (at?.dm) return { agents: Object.fromEntries(Object.keys(agents()).filter((k) => isLocalAgent(k, agents()[k])).map((k) => [k, { ...GUEST_SEED }])), public_commands: [] };
+      const b = at && !at.door ? appBeingOf(at.being) : null;
+      if (!b) return null;
+      return at.guest ? { agents: { [b.key]: { ...STRANGER_SEED, ...GUEST_SEED } }, public_commands: [] } : { agents: { [b.key]: { ...STRANGER_SEED } } };
+    }
     const client = ev?.surface === 'http' ? chatboxesOf(getConfig())[httpClientOf(ev.chatId)] : null;
     const chatbox = client?.being;
     if (chatbox) return { agents: { [chatbox]: { ...STRANGER_SEED, ...(client.team_group != null ? { mode: 'mention' } : {}), allowed_users: ['*'] } }, public_commands: [] };
@@ -3362,7 +3475,7 @@ ${more}`, 'utf8');
   };
   // --- services (each DI-wired; none closes over another) ---
   const services = {
-    identity: createIdentity({ now, timeZone: transcriptTimeZone, loadState: _loadState }),
+    identity: (() => { const id = createIdentity({ now, timeZone: transcriptTimeZone, loadState: _loadState }); return { ...id, build: (m) => { const ev = id.build(m); banLimb.note(ev); return ev; } }; })(),
     // sideGroupFor: a reply in a reply_in_side_group chat goes to its SI+ group (commands, below; decide runs once the spine exists).
     gating: createGating({ getConfig, loadState: _loadState, seedOf: strangerSeedOf, sideGroupFor: (ev, o) => commands.autoSideGroup?.(ev, o) }),
     // Router resolves an @token against the unified `agents:` block (operator 2026-07-02) —
@@ -3409,6 +3522,7 @@ ${more}`, 'utf8');
     // down, which passes commands.currentRoomOf directly because by THAT point commands exists).
     transcript: createTranscript({ contacts, labelOf, timeZone: transcriptTimeZone, io, currentRoomOf: (surface, chatId) => commands.currentRoomOf(surface, chatId),
       seedOf: strangerSeedOf,
+      onRecord: (r) => appRecorded(r),   // the app's doors (limbs.app)
       onLog: (m) => log.line?.(`[transcript] ${m}`) }),
     // peerMouth (operator 2026-09-05): THE reply path, so THE place the mouth decision is made —
     // null on a node with no peer_spine, and the sender is then byte-identical to before.
@@ -3597,7 +3711,7 @@ ${more}`, 'utf8');
     try { return await logToGroup(line); }
     catch { return false; }
   };
-  const brain = createBrainPool({ pool, getConfig, contacts, loadState: _loadState, writeState: _writeState, brains, labelOf, afterTurn: afterEveryTurn, onAlert: alertOperator, noticeTo: noticeToAdmin, resolveConfig: configResolver.configFor, resolveScope: createIdentityScope({ resolveMembers: memberResolver, getConfig, onLog: (m) => log.line?.(`[scope] ${m}`) }), io, beingLink, onLog: (m) => log.line?.(`[brain] ${m}`) });
+  const brain = createBrainPool({ boxAsOf: (folder) => boxAsTargetFor({ folder, loadState: _loadState, brain, getConfig, onLog: (m) => log.line?.(`[box-as] ${m}`) }), onBoxAs: (line) => { log.line?.(`[box-as] ${line}`); try { Promise.resolve(logToGroup(line)).catch(() => {}); } catch { /* best effort */ } }, pool, getConfig, contacts, loadState: _loadState, writeState: _writeState, brains, labelOf, afterTurn: afterEveryTurn, onAlert: alertOperator, noticeTo: noticeToAdmin, resolveConfig: configResolver.configFor, resolveScope: createIdentityScope({ resolveMembers: memberResolver, getConfig, onLog: (m) => log.line?.(`[scope] ${m}`) }), io, beingLink, onLog: (m) => log.line?.(`[brain] ${m}`) });
 
   // ── THE AUTO-LOGIN LIMB (plan plans/2610082200-EGPT-LOGIN-PLAN.md, approach (2)) ──────────────
   // Driven over the SAME CDP driver (src/tools/cdp.mjs) /chrome, /tabs, the web-brains and bus.mjs
@@ -3644,7 +3758,7 @@ ${more}`, 'utf8');
   // Without it the ack went out on this account while the reply came out of the peer's.
   // shellAwareBridgeOf: its reactions route as rawBridgeOf's do, and it also knows the console's chats (reactsAsBeing).
   // The emoji train's frames, read live (dispatch.thinking_frames / thinking_frame_ms, 2026-11-04).
-  const turns = createTurns({ brain, bridge, bridgeOf: shellAwareBridgeOf, peerMouth, log, thinkingFrames: () => getConfig()?.dispatch?.thinking_frames ?? THINKING_FRAMES, thinkingFrameMs: () => getConfig()?.dispatch?.thinking_frame_ms ?? THINKING_FRAME_MS });
+  const turns = createTurns({ brain, bridge, bridgeOf: shellAwareBridgeOf, peerMouth, onReacted: (r) => appReacted(r), log, thinkingFrames: () => getConfig()?.dispatch?.thinking_frames ?? THINKING_FRAMES, thinkingFrameMs: () => getConfig()?.dispatch?.thinking_frame_ms ?? THINKING_FRAME_MS });
 
   // operator slash commands (Self DM / authorized) — lifecycle wired now; reuses
   // the same exit codes the daemon respawns on.
@@ -3951,7 +4065,7 @@ ${more}`, 'utf8');
     if (r == null) return { outcome: 'not-supported', detail: `this chat's bridge cannot change a group's ${a.what} (Telegram groups only)` };
     return r.ok ? { outcome: 'set' } : { outcome: 'failed', detail: r.reason };
   };
-  const actions = createReplyActions({ bridge, bridgeOf: rawBridgeOf, peerMouth, bodyEmojiOf, labelOf, resolveConvDir, askAdvice: (a) => advice.ask(a), limbs: { book: bookLimb.book, email: mail.email, group: groupLimb, msg: (a, ev, being) => msgLimb(a, ev, being) }, actionsOf: (being) => getConfig()?.agents?.[being]?.actions, handlesOf: (being) => { const agent = getConfig()?.agents?.[being]; return agent && typeof agent === 'object' ? [...wakeTokens(being, agent), String(being).toLowerCase()] : null; }, wake: async (r) => { if (spineLate) await placeChat(r.chatId, `[wake] ${r.being}`); return spineLate?.wakeOnBackground(r); }, onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }), ffmpegCommand: tx.cliCfg.ffmpeg_command, onLog: (m) => log.line?.(`[actions] ${m}`) });
+  const actions = createReplyActions({ bridge, bridgeOf: rawBridgeOf, peerMouth, onReacted: (r) => appReacted(r), bodyEmojiOf, labelOf, resolveConvDir, askAdvice: (a) => advice.ask(a), limbs: { ban: banLimb.ban, book: bookLimb.book, email: mail.email, group: groupLimb, msg: (a, ev, being) => msgLimb(a, ev, being) }, actionsOf: (being) => getConfig()?.agents?.[being]?.actions, handlesOf: (being) => { const agent = getConfig()?.agents?.[being]; return agent && typeof agent === 'object' ? [...wakeTokens(being, agent), String(being).toLowerCase()] : null; }, wake: async (r) => { if (spineLate) await placeChat(r.chatId, `[wake] ${r.being}`); return spineLate?.wakeOnBackground(r); }, onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }), ffmpegCommand: tx.cliCfg.ffmpeg_command, onLog: (m) => log.line?.(`[actions] ${m}`) });
 
   // Heartbeats are DECLARATIVE now (operator 2026-07-01): the loader collects
   // them from the node config.heartbeats block + every conversation/room entity's
@@ -4729,7 +4843,7 @@ ${more}`, 'utf8');
     spine, bridge, shellPort, pool, peerNodes,           // shellPort: the second LIMB — exposed so its regulation is assertable, like bridge's
     telegramPort,                                        // null unless limbs.telegram is wired
     httpPort,                                            // null unless limbs.http is wired
-    appPort, appDevices,                                 // null unless limbs.app is wired
+    appPort, appDevices, appPhone,                              // null unless limbs.app is wired
     get cfg() { return cfg; },                           // the LIVE config (swapped by applyConfig)
     peerMouth,                                           // null on a node with no peer_spine — exposed for the same reason: "absent means absent" is assertable
     noticeToAdmin,                                       // the notice compaction says (log_to_group, else admin_channel) — exposed so it is assertable without a cooling timer
@@ -4737,6 +4851,7 @@ ${more}`, 'utf8');
     requestLogin,                                        // the spine's being-facing auto-login entry ("egpt can request to log in") — exposed so its outcome is assertable without a live Chrome
     dispatchHeartbeatPost, dispatchHeartbeatTurn,        // the heartbeat send paths — exposed so silent-vs-own-chat routing is assertable (like noticeToAdmin), no spine tick needed
     ingestLine,                                          // the ingest box's handler — exposed so a dropped file is assertable without the watcher
+    turnsIdle: () => turns.busy().length === 0,          // no turn in flight — exposed so a test ends after its last reply is written, not before
     asksIdle,                                            // the open questions' tick pass, awaitable — exposed so a pulse of the spine is assertable without sleeping
 
     stop: () => {
@@ -4752,7 +4867,7 @@ ${more}`, 'utf8');
       lagProbe.stop();
       frontDoor?.stop();
       spine.stop();
-      return background?.flush();   // its last state/background.json write: await it before removing the profile
+      return Promise.all([background?.flush(), statsSettled()]);   // the last state/background.json and state/stats writes: await them before removing the profile
     },
   };
 }

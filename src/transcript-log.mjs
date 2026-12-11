@@ -79,6 +79,9 @@ export function transcriptAppend({ existing = false, body, name, surface, slug, 
  * open the BODY rather than following a `]:`, which is the same position relative to the
  * `: ` separator they always had.
  */
+// THE NODE'S OWN VOICE in a record: command replies, heartbeat posts, /msg asks (recorded as being 'system').
+export const SYSTEM_SPEAKER = 'system';
+
 export function replyLine({ being, body, surfaced = true, streaming = false, now = new Date(), timeZone = null, chatName = null, node = null, surface = null, msgId = null } = {}) {
   const tag = streaming ? '(streaming) ' : (surfaced ? '' : '(not surfaced) ');
   return formatDispatchLine({
@@ -145,8 +148,10 @@ const _escapeBeing = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // LIST of the being's own labels because a straddling file carries more than one of them: new
 // blocks say the NAME (`don`), old blocks say the map KEY (`egpt`), and on a node where the two
 // differ neither alone finds the boundary. The caller passes both; the match is on either.
+// …never the node's own voice: a `system@` line is no being's reply, whatever a being is called.
+const _ownLabels = (being) => [being].flat().filter(Boolean).filter((b) => String(b).toLowerCase() !== SYSTEM_SPEAKER);
 function beingReplyRe(beings) {
-  const alt = [beings].flat().filter(Boolean).map((b) => _escapeBeing(String(b).toLowerCase())).join('|');
+  const alt = beings.map((b) => _escapeBeing(String(b).toLowerCase())).join('|');
   return new RegExp(`^(?:@?(?:${alt})${_NODE_Q}@\\[[^\\]]*\\]\\.\\S+\\s${_TS}|\\[@(?:${alt})${_NODE_Q}\\s${_TS}\\]:)`, 'i');
 }
 
@@ -178,7 +183,8 @@ function beingReplyRe(beings) {
  */
 export function contextSinceLastTurn(text, { being = null, maxChars = RECENT_CONTEXT_MAX_CHARS, exclude = null } = {}) {
   const blocks = stripFrontMatter(String(text ?? '')).split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
-  const mine = [being].flat().filter(Boolean).length ? beingReplyRe(being) : null;
+  const own = _ownLabels(being);
+  const mine = own.length ? beingReplyRe(own) : null;
   const skip = String(exclude ?? '').trim();
   const out = [];
   let used = 0, truncated = false;
@@ -266,6 +272,24 @@ function _datedEntries(text, { at, timeZone }) {
   return segs.flatMap(({ entries }) => entries);
 }
 
+// An entry's identity in a record: the chat and message id its head names (`<who>@[<chat>].<surface> (HH:MM) #<id>`),
+// else its text — a being's line, a stage direction and a voice outcome carry no id of their own.
+const _CHAT_ID = new RegExp(String.raw`^(?:\[\s*)?@?[^@\n]+@\[([^\]]*)\]\.(\S+)\s+${_TS}\s+#([^\s:]+)`);
+const _keyOf = (text) => { const m = _CHAT_ID.exec(text); return m ? `${m[1]}\0${m[2]}\0#${m[3]}` : text; };
+
+/**
+ * One transcript's entries as written, oldest first: { text, ts, key }. ts: when it was said (epoch ms; its day worked
+ * out as joinTranscripts does, in timeZone); key: its chat + message id, else its text. Day markers are not entries.
+ * @param {string} text  transcript.md, front matter included, or lines as they were handed to a turn
+ * @param {{at?: number, timeZone?: string|null}} opts  at: when its last line was written (ms)
+ */
+export function datedEntries(text, { at = Date.now(), timeZone = null } = {}) {
+  return _datedEntries(text, { at, timeZone }).map((e) => {
+    const t = e.blocks.join('\n\n');
+    return { text: t, ts: _epochOf(e.day, e.minute, timeZone), key: _keyOf(t) };
+  });
+}
+
 /**
  * Several transcripts' lines as ONE text, in time order (see above), for contextSinceLastTurn.
  *
@@ -277,7 +301,8 @@ function _datedEntries(text, { at, timeZone }) {
  * @returns {string}
  */
 export function joinTranscripts(sources, { being = null, now = Date.now(), timeZone = null } = {}) {
-  const mine = [being].flat().filter(Boolean).length ? beingReplyRe(being) : null;
+  const own = _ownLabels(being);
+  const mine = own.length ? beingReplyRe(own) : null;
   const lists = sources.map((s) => _datedEntries(s?.text, { at: s?.at ?? now, timeZone }));
   const at = (e) => e.day * 1440 + e.minute;
   const next = lists.map(() => 0);
@@ -437,6 +462,49 @@ export function bodyForMessageId(text, msgId) {
   // A voice note's arrival says "being transcribed" until its outcome is on the record.
   if (voiceBody != null && VOICE_ARRIVAL_MARK.test(entryBody ?? '')) return voiceBody;
   return editBody ?? entryBody;
+}
+
+// ── THE ENTRIES, READ BACK (operator 2026-12-04: an app door shows its chat as the transcript records it) ──────
+// Each entry's head read apart, by _ENTRY_HEAD's shape: { sender, id, replyTo, stage, tag, body, ts }. stage: a bracketed
+// stage direction (body: its action, the closing bracket off); tag: 'streaming' | 'withheld' (a `(streaming) ` or
+// `(not surfaced) ` body) or null; ts: epoch ms of its (HH:MM) on the day _datedEntries works out, in timeZone. A day
+// marker is no entry, nor a block no head reads (the older `[@being (HH:MM)]:` reply template).
+const _HEAD = new RegExp(String.raw`^(\[\s*)?(@?)([^@\n]+?)@\[[^\]]*\]\.\S+\s+${_TS}(?:\s+#([^\s:]+))?(?:\s+re\s+#\S+)?:[ \t]?`);
+const _TAGS = [['(streaming) ', 'streaming'], ['(not surfaced) ', 'withheld']];
+const _zoneFormats = new Map();
+function _zoneOffset(t, timeZone) {
+  if (!timeZone) return 0;
+  try {
+    if (!_zoneFormats.has(timeZone)) _zoneFormats.set(timeZone, new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }));
+    const p = Object.fromEntries(_zoneFormats.get(timeZone).formatToParts(t).map((x) => [x.type, x.value]));
+    return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute) - Math.floor(t / 60_000) * 60_000;
+  } catch { return 0; }
+}
+const _epochOf = (day, minute, timeZone) => { const wall = day * 86_400_000 + minute * 60_000; return wall - _zoneOffset(wall - _zoneOffset(wall, timeZone), timeZone); };
+
+/**
+ * A transcript's entries, oldest first (the last `last` of them).
+ * @param {string} text  transcript.md, front matter included, or one entry as it was appended
+ * @param {{at?: number, timeZone?: string|null, last?: number}} opts  at, timeZone: as joinTranscripts takes them
+ */
+export function transcriptEntries(text, { at = Date.now(), timeZone = null, last = Infinity } = {}) {
+  const out = [];
+  for (const e of _datedEntries(text, { at, timeZone }).slice(-last)) {
+    const raw = e.blocks.join('\n\n');
+    const h = _HEAD.exec(raw);
+    if (!h) continue;
+    const stage = !!h[1];
+    let body = raw.slice(h[0].length);
+    if (stage) body = body.replace(/\s*\]\s*$/, '');
+    const ref = _REPLY_REF.exec(body);
+    if (ref) body = body.slice(ref[0].length);
+    const tag = _TAGS.find(([t]) => body.startsWith(t));
+    out.push({
+      sender: h[2] ? h[3].replace(/\.[^.\s]+$/, '') : h[3].trim(), id: h[4] ?? null, replyTo: ref?.[1] ?? null, stage,
+      tag: tag?.[1] ?? null, body: tag ? body.slice(tag[0].length) : body, ts: _epochOf(e.day, e.minute, timeZone),
+    });
+  }
+  return out;
 }
 
 /**

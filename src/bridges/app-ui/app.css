@@ -39,7 +39,9 @@ button { font: inherit; color: inherit; }
 
 .view { display: flex; flex-direction: column; height: var(--app-h, 100dvh); }
 .view.busy { opacity: 0.6; pointer-events: none; }
-.scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: auto; }
+.newpill { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 2; padding: 6px 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--text); font-size: 0.85rem; box-shadow: 0 2px 8px rgba(0,0,0,.25); cursor: pointer; overflow-anchor: none; }
+.newpill[hidden] { display: none; }
 
 .bar {
   display: flex; align-items: center; gap: 8px; padding: 8px 12px; min-height: 52px;
@@ -51,6 +53,7 @@ button { font: inherit; color: inherit; }
 .bar .actions { display: flex; gap: 6px; }
 .icon { display: inline-flex; align-items: center; justify-content: center; min-width: 36px; height: 36px; border: 0; background: none; border-radius: 50%; font-size: 1.3rem; text-decoration: none; color: var(--text); cursor: pointer; }
 .icon.back { font-size: 1.9rem; line-height: 1; }
+.icon[hidden] { display: none; }
 .btn { display: inline-flex; align-items: center; padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--text); text-decoration: none; font-size: 0.9rem; cursor: pointer; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .btn[hidden] { display: none; }
@@ -90,6 +93,7 @@ button { font: inherit; color: inherit; }
 .row .sub, .sub { display: block; color: var(--muted); font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .time { color: var(--muted); font-size: 0.8rem; flex: none; }
 .row.own .title { color: var(--accent); }
+.row .title.dot { opacity: 0.6; }
 .empty { padding: 40px 16px; text-align: center; color: var(--muted); }
 .section { display: flex; flex-direction: column; gap: 8px; padding: 16px 16px 8px; color: var(--muted); font-size: 0.85rem; border-bottom: 1px solid var(--border); }
 .search { font: inherit; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text); }
@@ -130,10 +134,14 @@ button { font: inherit; color: inherit; }
 .msg.failed .meta { color: var(--bad); white-space: normal; }
 .meta { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 0 4px; margin-top: 2px; color: var(--muted); font-size: 0.72rem; white-space: nowrap; }
 .tag { padding: 0 6px; border-radius: 6px; background: var(--code); }
+.who { margin-bottom: 1px; color: var(--accent); font-size: 0.75rem; font-weight: 600; }
+.msg.cont .who { display: none; }
 .streaming .dots { animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: 0.2; } }
 .msg.reacted { padding-bottom: 12px; }
 .msg.reacted .bubble { position: relative; }
+.voice audio { display: block; width: 100%; min-width: 220px; max-width: 100%; }
+.transcript { margin-top: 2px; padding: 0 6px; border: 0; border-radius: 6px; background: var(--code); color: var(--muted); font-size: 0.75rem; cursor: pointer; }
 .reactions { position: absolute; bottom: -13px; right: 8px; display: flex; gap: 2px; }
 .msg.theirs .reactions { right: auto; left: 8px; }
 .reaction { padding: 0 5px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); font-size: 0.8rem; line-height: 1.5; animation: pop 0.2s ease-out; }
@@ -158,6 +166,8 @@ button { font: inherit; color: inherit; }
 .reader { background: var(--panel); }
 .reader.framed { display: flex; overflow: hidden; }
 .reader iframe { flex: 1; width: 100%; border: 0; color-scheme: light; background: #fff; }
+.readimg { display: block; max-width: 100%; margin: 0 auto; }
+.crumbs { padding: 6px 16px; background: var(--panel); border-bottom: 1px solid var(--border); color: var(--muted); font-size: 0.85rem; overflow-wrap: anywhere; }
 .doc { max-width: 46rem; margin: 0 auto; padding: 16px 18px 48px; line-height: 1.6; overflow-wrap: break-word; }
 .doc p, .doc ul, .doc ol, .doc blockquote, .doc pre, .doc table { margin: 0 0 1em; }
 .doc li > ul, .doc li > ol { margin: 0.2em 0; }
@@ -204,6 +214,7 @@ button { font: inherit; color: inherit; }
   padding: 8px 12px; border: 1px solid var(--border); border-radius: 20px; background: var(--bg); color: var(--text);
 }
 .composer textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.composer .readonly { padding: 6px 4px; color: var(--muted); font-size: 0.85rem; }
 .send { flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-text); font-size: 1.1rem; cursor: pointer; }
 .staged { padding: 2px 2px 6px; }
 .pressmenu {
@@ -212,3 +223,14 @@ button { font: inherit; color: inherit; }
 }
 .pressmenu button { padding: 8px 14px; border: 0; border-radius: 999px; background: none; color: var(--text); font-size: 0.95rem; cursor: pointer; }
 .pressmenu[hidden] { display: none; }
+.reactrow { display: flex; gap: 2px; align-items: center; flex-wrap: wrap; }
+.pressmenu .reactrow button { padding: 6px 8px; font-size: 1.1rem; }
+.pressmenu .reactrow button.on { background: var(--panel); outline: 1px solid var(--border); }
+.emojiin { width: 4.5rem; padding: 6px 8px; border-radius: 999px; border: 1px solid var(--border); background: none; color: var(--text); }
+.reaction.mine { cursor: pointer; }
+.pressmenu { flex-wrap: wrap; justify-content: center; max-width: 94%; border-radius: 20px; }
+
+.quoted { margin-bottom: 4px; padding: 2px 8px; border-left: 3px solid var(--accent); border-radius: 4px; background: var(--code); color: var(--muted); font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qwho { margin-right: 6px; color: var(--accent); font-weight: 600; }
+.more { padding: 0 4px; border: 0; background: none; color: var(--muted); font-size: 0.9rem; line-height: 1; cursor: pointer; }
+.replystrip[hidden] { display: none; }

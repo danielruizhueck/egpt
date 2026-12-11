@@ -56,7 +56,7 @@ that being (`/e agents compact`). A chat whose conversations.yaml entry sets
 commands included (`[]` = by none).
 
 Anyone else in a chat runs only the commands `public_commands` names: the root
-key in config.yaml (default `[split, send, end, side]`), or the chat's own
+key in config.yaml (default `[split, send, end, side, secret]`; `secret` opens that group's own secrets page), or the chat's own
 conversations.yaml entry, which replaces it (`[]` = none). A listed `agents`
 opens only the bare list; its verbs stay authorized-only.
 
@@ -169,11 +169,13 @@ being's own chat and the chat itself never are. `msg: false` in config.yaml turn
                                                config; bare lists pending,
                                                approved, declined (see
                                                "Migrations that ask" below)
-/<handle> secret [name | confirm <code>]       operator only: a temporary link to
-                                               the secrets page (see "Secrets
-                                               page" below); with a name it opens
-                                               on that secret; confirm <code>
+/<handle> secret [name | confirm <code>]       a temporary link to this group's
+                                               secrets page (see "Secrets page"
+                                               below); with a name it opens on
+                                               that secret; confirm <code>
                                                activates it from the page's code
+/<handle> secret node [name]                   operator only: the same page on
+                                               the node's own secrets
 /<handle> browser [<profile> [new]] [keep]     this chat's browser, opened on its
                                                own screen (its profile: the one
                                                it was put on, else shared; a
@@ -263,6 +265,28 @@ as `--tools` with `--strict-mcp-config`, and ignores every `allowed_paths`
 grant — the type's, the node's and the conversation's. Its kickoff feed is its
 identity plus `10-actions` and `40-rules` only; `30-pointers` is neither fed
 nor kept in its `directives/`, and it gets no config card and no browser.
+
+#### `box_as` — a boxed being takes on another conversation's identity
+
+On Linux every boxed conversation runs as its own uid, with its own `.ssh/`. To let
+being B (say, in a board group) use what conversation A (say, the work group) can
+reach, set on B's agent entry in `conversations.yaml`:
+
+    agents:
+      ed: { box_as: /home/egpt/.egpt/conversations/telegram/team-room }
+
+B's box then launches as A: A's uid, A's folder read-write at its real path (also
+`~/as`), A's `allowed_paths` grants and A's `.ssh` (also `~/.ssh`; ssh accepts A's keys). B just
+works in them for the whole session; nothing is asked of the spine. B's own
+conversation stays B's: cwd, transcript, logs, media, directives and thread store
+are B's folders, mounted in the same box, and nothing of it lands in A's folder or
+chat. B keeps its own `allowed_paths` too. One audit line per launch (being, chat,
+A's folder) goes to the daemon log and `log_to_group`. There is no time or parallel
+limit. A must be a registered conversation whose beings all run boxed, and not B
+itself; otherwise the line is refused in the log and B runs as itself. Linux only.
+Removing the key reopens B's warm session on the next turn. B can read and write
+everything A's box can, and that is the intent; A's own box does not gain access to
+B's folder, and no other conversation gains anything.
 
 `regular`, `all`, `sandbox` and `reader` are the whole set (`ACCESS_LEVELS`,
 src/spine/permission-levels.mjs); the command's usage line is built from it,
@@ -453,8 +477,24 @@ go quiet (runner exit 0, not in the back-up message, listed by `/<handle> migrat
 
 ### Secrets page — `/<handle> secret [name]`
 
-Manage the node's secrets (bot token, GitHub token, …) and your team's from a
-browser, without a shell. Operator only. Nothing to configure: like a browser
+Manage a group's secrets from a browser, without a shell. **A group's secrets are
+seen by the whole group** (everyone who can run `secret` in it is a member for
+that), and by nobody of another group. They live in that group's conversation
+folder, `<folder>/secrets/`; a Telegram topic, a `/split` and a `/join` room
+use the folder of their group, and a renamed folder takes its secrets along. The
+chat decides the scope on the node, from where `secret` was typed, never from the
+browser. Inside a group a secret can still be locked with a password (below):
+the browser keeps it garbled until the password is typed, and the group shares
+that password out of band. The node's own secrets (bot token, GitHub token, …,
+`secrets/managed/`) are the operator's alone: only `/<handle> secret node` opens
+them, and only for the operator; a member's session never lists, reads or writes
+them. Move a node secret into a group by saving it there. The ayde browser serves it to root only. Keep `secrets\` out of your folder
+backup the way `.ssh\` is (that exclude list lives in the backup tool, not in
+eGPT); beings boxed in that conversation can read the folder, as the whole group can. Anyone the chat's `public_commands` admit may run it
+(`secret` is in the default list), and gets the same page. To make it
+operator-only, set `public_commands:` without `secret`, in config.yaml or per
+chat in conversations.yaml. Never from a website chatbox (surface `http`),
+whatever `public_commands` says. Nothing to configure: like a browser
 screen's link, it is a temporary public address (a random
 `*.trycloudflare.com`, through cloudflared) that exists only while the session
 does. The command answers in the chat where you typed it, and only there, with
@@ -507,7 +547,7 @@ Each save, rename or forget posts one `secret_changed` line to the log channel
 (name, action, who, plain, encrypted or history; never the value). Names: letters,
 digits, `.`, `_`, `-` (up to 100); values up to 64 KB.
 
-Where it lives: `secrets/managed/` (values, `.meta.json`, `.history/<name>/<stamp>`),
+Where it lives: a group's `<conversation folder>/secrets/`, the node's `secrets/managed/` (each: values, `.meta.json`, `.history/<name>/<stamp>`),
 apart from the node's own token files (`shell.token`, `telegram-*.token`, …): the
 page does not list, read or overwrite them, and refuses a name that is a file in
 `secrets/`. On Windows the folder and its files are locked to your user and SYSTEM
@@ -571,6 +611,11 @@ spine restart forgets it. `/<handle> browser close` closes the browser itself: i
 Chrome, its link and its screen; the next need starts them again. On a desktop
 node (Windows) the browser opens as a normal window on that PC and the answer
 says so: no screen, no link.
+
+`chrome.close_idle_minutes` (default `0` = never) closes the Chrome itself: a group
+Chrome (any group, `brain` included) with no browser use, no input in
+its open link and no `browser keep` for that many minutes is closed like a memory
+eviction, one log line. The profile stays; the next use relaunches it logged in.
 
 `/<handle> browsers` (alias `/<handle> browser list`, owners only) answers which
 browsers are open on this node and for whom, one line each, or `no browsers

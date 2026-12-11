@@ -290,6 +290,22 @@ agents:
     conversation_defaults:
       access_level: all         # the ONE unsandboxed being - it runs as you, because its job is to change the machine
       sandboxed: false
+  # MOD, the invisible moderator (cheap Haiku): wakes on a stranger's line in every chat, never on the operator's, a being's
+  # or the mouth's. Posts nothing - no 👾, no ⏳, no ✓, no words; its only act is `/ban #<id> [minutes] [reason]`, and each
+  # ban is one line in log_to_group. Bans persist in state/bans.json; /bans lists them, /unban clears them.
+  # Copy config/skeletons/agents/identities/mod.md to config/agents/identities/.
+  # mod:
+  #   configuration: haiku-low        # config/agents/haiku-low.yaml
+  #   personality: mod                # config/agents/identities/mod.md
+  #   handles: []                     # nobody addresses it
+  #   name: "mod"
+  #   mode: on                        # every chat
+  #   silent: true                    # never marks, never posts; only its /ban runs
+  #   actions: [ban]                  # the capability: no other being has it
+  #   conversation_defaults:
+  #     access_level: reader
+  #     sandboxed: true
+  #     allowed_users: [ '*' ]
   # S, the chat superintendent: one per chat (its own thread there, started in the chat's folder),
   # woken ONLY by "/<handle> super <message>" from you or a being - so no handles.
   # super:
@@ -347,7 +363,7 @@ networks:
   telegram: { admin_chat_ids: [] } # limbs.telegram bot; its owners are Telegram numeric ids
   signal:   { admin_chat_ids: [] }
 # commands anyone in a chat may run; a chat's own conversations.yaml list replaces it
-# public_commands: [split, send, end, side]
+# public_commands: [split, send, end, side, secret]   # drop secret → /secret is operator-only (secret opens the chat's own group secrets; secret node, the node's, is always operator-only)
 
 # /<handle> msg <chat> <text> posts <text> as written, as that being, into another chat (the operator's own line: any
 # chat; else one it already answers in); false = refused
@@ -383,7 +399,7 @@ networks:
 #   bot_quiet: true                 # a turn another being/node's line triggered: no ⏳ train, posted once whole,
 #                                   # its '…' never shown (only logged). false = shown like a human's. Humans unaffected.
 #   thinking_train: emoji           # emoji: no ⏳ bubble; the line gets 👾 at arrival, 🤔 when its turn starts, off at the end.
-#                                   # A tool use takes it off and opens the ⏳ bubble with the text so far.
+#                                   # The bubble opens with the first words; a turn with none (a /react, a silence) leaves no message.
 #                                   # bubble: the ⏳ placeholder as before; also any chat no reaction can go on.
 #   thinking_frames: random         # the emoji train's started phase, one every thinking_frame_ms until the mark comes off:
 #                                   # random = 🤔, then any of Telegram's reaction set but the one showing; or a list, in order.
@@ -605,6 +621,7 @@ networks:
 #   launch_estimate_mb: 500    # per-Chrome memory cost floor for group-Chrome admission when none is running to measure
 #   memory_margin_mb: 1024     # free physical memory a group-Chrome launch must leave; below it the idlest group Chrome is evicted, else it launches anyway (logged; never denied)
 #   idle_minutes: 30           # a browser screen link closes after this many minutes with no browser use and no click/typing in it, viewers or not (the Chrome stays); 0 or keep = never. Per launch: /<handle> browser keep
+#   close_idle_minutes: 0      # close a group Chrome (any group, brain included) after this many minutes with no browser use, link input or keep; its profile stays and the next use relaunches it, still logged in. 0 = never
 
 # --- Auto-login (opt-in) -----------------------------------------------------
 # /login <site> signs in on the brain Chrome using CHROME'S OWN saved password: the spine reads the

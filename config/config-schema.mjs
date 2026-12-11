@@ -904,7 +904,10 @@ export const CONFIG_SCHEMA = {
                           (this limb serves the page, behind the site's proxy). Unset: it answers with
                           a temporary cloudflared tunnel to a listener serving only that page, closed
                           with the session; no limb needed. Either way the page waits for
-                          /<handle> secret confirm <code> typed in that chat
+                          /<handle> secret confirm <code> typed in that chat. The page is that GROUP's
+                          secrets (<its conversation folder>/secrets/, the whole group sees them, a
+                          locked value needs its password); the node's own (secrets/managed/) open
+                          only with /<handle> secret node, for the operator
         ayde              { on: false (default) | true, path: /ayde,
                           public_max_level: team (default) | devs | admin | root,
                           scope: [] (default) }:
@@ -1063,8 +1066,11 @@ export const CONFIG_SCHEMA = {
                               not a bare init), before the being is invoked. command: an argv
                               list or one path, no shell; {folder}, {chat_id} and {client} in it
                               are filled (tools/template.mjs). stdin: one JSON object {folder,
-                              chat_id, client, claims} (claims: the verified identity's, null
-                              unsigned). timeout_ms default 8000 (then killed). Exit 0: the line
+                              chat_id, client, claims, identity_token} (claims: the verified
+                              identity's, null unsigned; identity_token: the signed token exactly
+                              as the host page sent it, already verified, null unsigned: only on
+                              stdin, never in argv or a log, so a hook can hand it on, e.g. to a
+                              database that checks the same signature). timeout_ms default 8000 (then killed). Exit 0: the line
                               goes on. Nonzero, a spawn error or the timeout: the being is not
                               invoked; the line is recorded only (transcript, panel, team topic)
                               and the chatbox's being says fail_text in that conversation. One
@@ -1232,6 +1238,15 @@ export const CONFIG_SCHEMA = {
                     (transcripts, the being's prompt, accumulated context), as on WhatsApp ("An").
                     Display only: the API's from stays "operator", and so does the identity
                     (userId) the operator is authorized by.
+        phone       optional: { beings: [] } (API v1.1, the phone as a limb, phase 1). An operator device's
+                    POST /app/phone/notifications enters each new notification (by key and ts) in the
+                    conversation app:phone (conversations/app/phone/, no being on until conversations.yaml
+                    puts one there) as "📱 <app_label>@[phone].app (HH:MM): <title> — <text>". beings: the
+                    beings (key or handle) that may run: node "$EGPT_ASK_SPINE" phone
+                    <battery|location|notifications|ping> [json-args], asked of the operator device whose
+                    /app/events?phone=1 opened last (60 s to answer); notifications is the node's own copy
+                    (the last 200, {"n": 1-200}, default 20). Default: none. Live. Each ask, refused or
+                    answered, is a line of <EGPT_HOME>/state/phone-audit.jsonl (being, cap, ts, ok; no data).
         public_url  optional: the URL /<handle> pair names. Default with front_door: https://<domain>
                     (:<port> when not 443); else unset.
         front_door  optional, no default: { caddy: { domain, port: 443, email: null, bin: null } }, the
@@ -2358,8 +2373,20 @@ export const CONFIG_SCHEMA = {
         are its group's; the bot must be an admin with "Change group info";
         the photo is a file in the conversation folder, checked like /media;
         outcome set | failed (+ Telegram's reason) | not-supported (not a
-        Telegram chat), returned to the being as a wake turn). Absent = none:
+        Telegram chat), returned to the being as a wake turn), ban (2026-12-08:
+        /ban #<id> [minutes] [reason] mutes the SENDER of that message in this
+        chat through the media-flood ban; /bans, /unban and state/bans.json
+        cover it; never an allowed user, a being, the mouth or this node's own
+        accounts; one line in log_to_group; no wake turn). Absent = none:
         the verb is refused and logged, never run.
+      silent
+        OPTIONAL Boolean (operator 2026-12-08). true = an INVISIBLE being (the
+        moderator): its turn shows nothing in the chat - no emoji train, no ⏳,
+        no ✓, no steer ack, no words, no failure line - and it wakes only on a
+        line from someone who is not an allowed user, a being, the mouth or
+        this node's own account (never a reaction). The only thing it can do is
+        a limb its actions list enables, and only /ban runs for it (reply,
+        react, media... are refused and logged). src/spine/gating.mjs decide.
       public
         OPTIONAL Boolean (operator 2026-10-15). true = a public-facing agent
         (edw-marketer): the person in its chat sees only its reply text - no
@@ -2788,6 +2815,25 @@ export const CONFIG_SCHEMA = {
     needs a real filesystem ACE on the folder; that is what the share list
     above grants per turn, but the folder must still be reachable by the pool
     group at all (setup/SANDBOX.md).
+
+    BOX AS (conversations.yaml, per conversation; operator 2026-12-08). A
+    related grant that is NOT a path grant: agents.<being>.box_as, ONE
+    conversation folder path (the allowed_paths key forms). That sandboxed
+    being's box then runs with THAT conversation's identity for its whole
+    session - its uid, its folder mounted read-write at its real path, its own
+    allowed_paths grants and its .ssh - while the being's own conversation
+    (cwd, transcript, logs, media, thread store) stays its own and is mounted
+    in the same box:
+
+      agents:
+        ed: { box_as: /home/egpt/.egpt/conversations/telegram/team-room }
+
+    The path must be a registered conversation folder whose beings all run
+    boxed, and not the being's own; anything else is refused with a log line
+    and the being runs as itself. Linux only (ignored elsewhere). The box
+    launches through egpt-box -AsFolder; one line per launch goes to the
+    daemon log and log_to_group. There are no limits. The being reaches the
+    folder at ~/as, and ~/.ssh is that folder's .ssh. DEFAULT: unset - off.
   `,
 
   background_agents: `
@@ -3184,6 +3230,13 @@ export const CONFIG_SCHEMA = {
         this margin; below it, evict the idlest group Chrome and retry, else
         launch anyway with one log line — a browser is never denied (operator
         2026-10-24). NEVER gates or evicts the brain Chrome. Node-level.
+      close_idle_minutes
+        INT minutes (DEFAULT 0 = never). A group Chrome (any group, brain
+        included) unused for this many minutes is killed through the
+        same path as a memory eviction and logged ("closed idle group Chrome").
+        Unused = no CDP request or spine browser use (a being's tool, /tabs, /open...), no
+        input in its open screen link, and no "browser keep". Its profile stays
+        on disk; the next use relaunches it logged in. Frees RAM on a small node.
       idle_minutes
         INT minutes (DEFAULT 30), or "keep"; 0 and "keep" = never. A browser
         group's screen link (/<handle> browser) closes, with its VNC, after this
@@ -3794,7 +3847,7 @@ export const CONFIG_SCHEMA = {
     the node's allowed users' only (Self DM, networks.<surface>.allowed_users, the owner).
     Command words, with or without the '/'. A node-signed line is never admitted (it runs
     /super only, agents.super).
-      config.yaml, root key:           DEFAULT [split, send, end, side] (join retired 2026-10-25)
+      config.yaml, root key:           DEFAULT [split, send, end, side, secret] (join retired 2026-10-25)
       conversations.yaml, a chat's own entry: REPLACES the root list there; [] = none.
     A listed agents opens only the bare /agents list (agents_list); its verbs stay
     allowed-users only. Each command's own rules still apply (/end only in a side group).

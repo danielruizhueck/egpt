@@ -93,11 +93,12 @@ export const THINKING_FRAME_MS = 2000;
  *                     node, every test fake) ⇒ no mouth is ever consulted and this is
  *                     byte-identical to before.
  *        thinkingFrames / thinkingFrameMs — () => the train's frames ('random' or a list) / their interval (boot: config dispatch).
+ *        onReacted — makeOutbound's: each mark and ack as it lands or comes off (boot: an app door shows them).
  *        rng — the random frame's pick.
  */
-export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth = null, log = null, thinkingFrames = () => THINKING_FRAMES, thinkingFrameMs = () => THINKING_FRAME_MS, rng = Math.random, setTimeout: setTimeoutFn = (fn, ms) => globalThis.setTimeout(fn, ms), clearTimeout: clearTimeoutFn = (t) => globalThis.clearTimeout(t) } = {}) {
+export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth = null, onReacted = null, log = null, thinkingFrames = () => THINKING_FRAMES, thinkingFrameMs = () => THINKING_FRAME_MS, rng = Math.random, setTimeout: setTimeoutFn = (fn, ms) => globalThis.setTimeout(fn, ms), clearTimeout: clearTimeoutFn = (t) => globalThis.clearTimeout(t) } = {}) {
   const note = (s) => { try { log?.line?.(s); } catch {} };
-  const outbound = makeOutbound({ bridge, bridgeOf, peerMouth, onLog: note });
+  const outbound = makeOutbound({ bridge, bridgeOf, peerMouth, onReacted, onLog: note });
 
   const turnBy = makeSerialByKey();           // per-conversation turn FIFO (the §7 "one turn at a time per key")
   const trains = new Map();                    // convKey -> in-flight+queued turn count (drives the queued placeholder)
@@ -119,6 +120,11 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
   // THE CHAT is recorded beside the sender (operator 2026-09-01) because the KEY no longer
   // implies one: keyOf resolves it through brain.scopeOf, so a SHARED SCOPE puts several chats
   // on one key. Every caller that claims the live slot records both — see admitsNewInput.
+  // The lines handed to a live turn whose model-take is not known (or never came): { to, chatId, text, id }. A turn that
+  // ends without taking one lets the CLI answer it in a turn of its own, reported up by its text (wakeOnBackground), which
+  // asks steeredIds for the ids to say it answers. A line the model took leaves at once (its turn's reply answers it).
+  const steerLedger = [];
+  const STEER_LEDGER_MAX = 200;
   const liveTurnBy = new Map();                // convKey -> { senderId, chatId, out? } of the message the LIVE turn is answering (out: its reply)
 
   // Per-conversation turn key = the routed being + the conversation its INSTANCE lives in.
@@ -151,7 +157,8 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
   // fake, every older caller) falls back to the event, which carries no flag ⇒ false ⇒ unchanged.
   async function keyOf(being, ev) {
     const scope = (await brain.scopeOf?.(being, ev)) ?? ev;
-    return { key: `${being}:${scope.surface}:${scope.chatId}`, pinned: scope.pinned === true };
+    // pinned: the pin's address { surface, chatId } (truthy) — where the being's room transcript lives — or false.
+    return { key: `${being}:${scope.surface}:${scope.chatId}`, pinned: scope.pinned === true ? { surface: scope.surface, chatId: scope.chatId } : false };
   }
 
   // THE ONE allow_new_input VERDICT, asked by both halves of the rule (operator 2026-08-31).
@@ -278,11 +285,24 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
       for (const g of mine[acct]) if (showing.has(bare(g)) || (g === on[acct] && !foreign)) await take(acct, g);
       on[acct] = null;
     };
-    let chain = put(at, glyphs[0], handover || !wait ? {} : { wait });
+    const hereP = put(at, glyphs[0], handover || !wait ? {} : { wait });
+    let chain = hereP, leaving = null;
+    // The mouth already holds its copy: it takes the first mark itself, not behind the holder's API, which can be slow
+    // (kg 2026-12-09: ~10 s to place, 51 s to take off). The holder's mark, if it lands, comes off in the background.
+    const held = handover ? Promise.resolve(outbound(to, ev.chatId).mouthHas(key, 0, what, true)).catch(() => false) : null;
+    if (handover) {
+      const viaMouth = held.then((has) => {
+        if (!has || done || at !== 'here' || on.here) return new Promise(() => {});
+        at = 'mouth';
+        leaving = hereP.then(() => take('here'));
+        return put('mouth', glyphs[0]);
+      });
+      chain = Promise.race([hereP, viaMouth]);
+    }
     const step = (fn) => { busy++; chain = chain.then(fn).finally(() => { busy--; }); return chain; };
     const show = (g) => step(async () => { if (!done && g !== on[at]) await put(at, g); });
     if (handover) {
-      Promise.resolve(outbound(to, ev.chatId).mouthHas(key, wait, what)).then((has) => has && step(async () => {
+      held.then((now) => now || outbound(to, ev.chatId).mouthHas(key, wait, what)).then((has) => has && step(async () => {
         if (done || at !== 'here' || !on.here || !(await put('mouth', on.here))) return;
         at = 'mouth';
         await take('here');
@@ -309,12 +329,31 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
         return chain;
       },
       off() {
-        if (!done) { done = true; if (timer) clearTimeoutFn(timer); step(async () => { await clear('here'); await clear('mouth'); }).then(ended, ended); }
+        if (!done) { done = true; if (timer) clearTimeoutFn(timer); step(async () => { await leaving; await clear('here'); await clear('mouth'); }).then(ended, ended); }
         return chain;
       },
     };
   }
-  const train = (to, ev) => receipt(to, ev, TRAIN_EMOJI, { what: 'train', wait: TRAIN_COPY_WAIT_MS, handover: true, frames: thinkingFrames });
+  // THE MOUTH NEVER GATES DISPATCH (operator 2026-12-09): canMark reads the mouth's room (roster, route), so the verdict the
+  // gate and the train use is the last one seen per chat, else the sync half (a mouth account exists); the probe runs in the
+  // background and corrects the next line, and a train placed on a wrong guess comes off.
+  const verdicts = new Map(), probes = new Map();
+  const markKey = (to, ev) => `${to} ${ev.chatId}`;
+  function probeMark(to, ev) {
+    const k = markKey(to, ev);
+    if (!probes.has(k)) probes.set(k, canMark(to, ev).then((v) => { verdicts.set(k, v); return v; }).finally(() => probes.delete(k)));
+    return probes.get(k);
+  }
+  function canMarkNow(to, ev) {
+    probeMark(to, ev);
+    const k = markKey(to, ev);
+    return verdicts.has(k) ? verdicts.get(k) : outbound(to, ev.chatId).reacts() === true;
+  }
+  function train(to, ev) {
+    const r = receipt(to, ev, TRAIN_EMOJI, { what: 'train', wait: TRAIN_COPY_WAIT_MS, handover: true, frames: thinkingFrames });
+    probeMark(to, ev).then((ok) => { if (!ok) r.off(true); });
+    return r;
+  }
   // May the train go on this chat's lines (makeOutbound canMark)? The fact gating.decide takes for `emoji`.
   async function canMark(to, ev) {
     try { return (await outbound(to, ev.chatId).canMark()) === true; }
@@ -341,6 +380,9 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
   // safety story: the pool's `steer` never runs a turn as a fallback (warm-sessions.mjs), so a
   // false can never leave a turn running that nobody delivers.
   //
+  // RULED 2026-12-03: a line handed here that the turn ends without taking is NOT lost. The CLI runs it as a turn of its own
+  // right after (pure-text turns do not absorb it), and warm-cli-session.mjs reports that answer up (`steered`, onBackgroundDone)
+  // to spine.wakeOnBackground, which posts it to the chat once — or, if the CLI never ran it, hands the being the line.
   // HANDED TO IS NOT INGESTED BY, AND THE RETURN VALUE STILL CANNOT TELL THEM APART (operator
   // 2026-09-09, OPEN). Whether the model TOOK the line is knowable — that is what `handed.ack`
   // answers — but not in time to be this function's answer: measured on the real CLI, the ack
@@ -361,6 +403,16 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
   // node's account, on the other side of the wire — so the responder passes ack:false and the
   // reaction is simply not attempted. Every local caller omits it and is unchanged.
   // `human`: the line is a human's — handed in, it opens an ambient live turn's train.
+  const took = (line) => { const i = steerLedger.indexOf(line); if (i >= 0) steerLedger.splice(i, 1); };
+  // The ids of the lines `texts` (what the CLI ran in a turn of its own) are, consumed from the ledger; texts it has no line for are skipped.
+  function steeredIds(to, chatId, texts) {
+    const ids = [];
+    for (const text of texts) {
+      const i = steerLedger.findLastIndex((l) => l.to === to && l.chatId === chatId && l.text.trim() === String(text).trim());   // newest first: a stale entry (its own turn never came) must not take a later identical line's id
+      if (i >= 0) ids.push(steerLedger.splice(i, 1)[0].id);
+    }
+    return ids;
+  }
   async function steerLiveTurn({ to, ev, turnKey, ack = true, human = false }) {
     const live = liveTurnBy.get(turnKey);
     if (!live) return false;                          // nothing streaming on this key to steer
@@ -393,6 +445,8 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
     // "wove … into the live turn", said on the strength of a successful stdin write.
     note(`steer ${to}/${ev.chatId}: handed ${who}'s message to the live turn (allow_new_input=${allow})`);
     if (human) live.out?.begin?.();
+    const handedLine = ev.msgId != null ? { to, chatId: ev.chatId, text: ev.line ?? ev.body ?? '', id: ev.msgId } : null;
+    if (handedLine) { steerLedger.push(handedLine); if (steerLedger.length > STEER_LEDGER_MAX) steerLedger.shift(); }
 
     // 👍 — THE MODEL'S OWN ACKNOWLEDGEMENT, AND ONLY THAT (operator 2026-09-09). `handed.ack`
     // settles from CLI events alone (warm-cli-session.mjs: the `--replay-user-messages` echo of
@@ -407,9 +461,12 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
     // evidence, so it gets no 👍. That is the contract stated as a default rather than enforced
     // with a branch.
     const evidence = handed?.ack;
+    if (typeof evidence?.then === 'function' && !ack) evidence.then((r) => { if (r?.ok) took(handedLine); }, () => {});
     if (ack && typeof evidence?.then === 'function') {
       evidence.then(async (r) => {
         if (r?.ok) {
+          took(handedLine);
+          if (handedLine) live.out?.answers?.([handedLine.id]);   // the reply being written answers this line too
           note(`steer ${to}/${ev.chatId}: the model took the steered message — placing the ${STEER_ACK_EMOJI}`);
           await receipt;
           await lines.get(lineOf(ev))?.gone;
@@ -468,9 +525,11 @@ export function createTurns({ brain, bridge = null, bridgeOf = null, peerMouth =
     setLive: (key, live) => { liveTurnBy.set(key, live); },
     clearLive: (key) => { liveTurnBy.delete(key); },
     steerLiveTurn,
+    steeredIds,
     steerRelayedTurn,
     receipt,
     train,
     canMark,
+    canMarkNow,
   };
 }

@@ -23,6 +23,7 @@ class El extends EventTarget {
   replaceChildren(...k) { this.kids = []; this.append(...k); }
   remove() { if (this.parentNode) this.parentNode.kids = this.parentNode.kids.filter((k) => k !== this); }
   focus() { focused = this; }
+  getBoundingClientRect() { return { top: 0 }; }
   setSelectionRange(a, b) { this.caret = [a, b]; }
   contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
   get previousElementSibling() { const sibs = this.parentNode?.kids.filter((k) => k instanceof El) ?? []; return sibs[sibs.indexOf(this) - 1] ?? null; }
@@ -521,8 +522,9 @@ describe('quoting in the chat', () => {
       expect(menu.hidden).toBe(true);
       hold(bubble);
       expect(menu.hidden).toBe(false);
-      expect(menu.kids.map((k) => k.text())).toEqual(['Quote message', 'Copy']);
-      menu.kids[0].dispatchEvent(new Event('click'));
+      expect(menu.kids[0].className).toBe('reactrow');
+      expect(menu.kids.slice(1).map((k) => k.text())).toEqual(['Reply', 'Quote message', 'Copy']);
+      menu.kids[2].dispatchEvent(new Event('click'));
       expect(input.value).toBe(`> ${'a'.repeat(600)}…\n\n`);
       expect(menu.hidden).toBe(true);
       expect(store.get('egpt-draft:app:egpt')).toBe(input.value);
@@ -542,7 +544,7 @@ describe('quoting in the chat', () => {
       const tap = new Event('click', { cancelable: true });
       bubble.dispatchEvent(tap);
       expect(tap.defaultPrevented).toBe(true);
-      menu.kids[1].dispatchEvent(new Event('click'));
+      menu.kids[3].dispatchEvent(new Event('click'));
       expect(writeText).toHaveBeenCalledWith(SAID);
       expect(menu.hidden).toBe(true);
       v.dispose();
