@@ -619,6 +619,23 @@ function _normalizeEntry({ name, source, cwd, raw, isAlive, aliveFallbackMs, ali
   return { name, source, everyMs: ms, rawFrequency: raw.frequency, action };
 }
 
+// The fire ledger and the pause file, both keyed by the full beat name <ns>:<name>.
+export const beatStateFiles = (egptHome) => ({ ledger: join(egptHome, 'state', 'heartbeats-daily.json'), paused: join(egptHome, 'state', 'heartbeats-paused.json') });
+// A renamed conversation's rows, <from>:* → <to>:*, in place. A row already under the new name is kept (paused stays
+// paused); with `later`, the later fire wins, so no beat fires twice. → { before, after } of each touched key (null: absent).
+export function rekeyBeatRows(map, fromNs, toNs, { later = false } = {}) {
+  const before = {}, after = {};
+  for (const k of Object.keys(map).filter((x) => x.startsWith(`${fromNs}:`))) {
+    const to = `${toNs}${k.slice(fromNs.length)}`;
+    Object.assign(before, { [k]: map[k], [to]: map[to] ?? null });
+    const keep = map[to] != null && !(later && String(map[k]) > String(map[to])) ? map[to] : map[k];
+    delete map[k];
+    map[to] = keep;
+    Object.assign(after, { [k]: null, [to]: keep });
+  }
+  return { before, after };
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.resolver                        the config RESOLVER (src/spine/config-resolver.mjs) — THE walk; supplies the node rung (heartbeats + default_time_zone), every entity's UNION-merged heartbeats block, the aggregate paths and the staleness probe
@@ -627,6 +644,7 @@ function _normalizeEntry({ name, source, cwd, raw, isAlive, aliveFallbackMs, ali
  * @param {() => number} [deps.now]                     clock for the stale-`when` check at load time AND for each run's elapsed time
  * @param {(cmd:string, opts:object) => any} deps.spawn                        child_process.spawn seam (shell:true)
  * @param {(t:{being:string, ns:string, prompt:string, name:string, beingWritten?:boolean, silent?:boolean, to?:string}) => Promise<{text?:string}>} [deps.dispatchTurn]   an `agent:` beat's TURN, injected by boot (ns → the conversation, then brainpool.turn). The loader never imports the brain: it hands over the being, the entity and the framed prompt and lets boot run it through the ONE turn path. It RETURNS the turn result; the loader puts a prefix of `text` in the run's outcome line. `silent` → boot posts the reply to eGPT Admin, not the entity's chat.
+ * @param {(p:{name:string, reason:string}) => any} [deps.onFailed]   called once per failed run (any beat kind), after its FAILED line; boot posts it to log_to_group.
  * @param {(p:{ns:string, name:string, text:string, silent?:boolean, to?:string}) => Promise<any>} [deps.dispatchPost]   a `post:` beat's message — AND every beat's firing announcement — into its entity's chat, injected by boot. `silent` → boot posts to eGPT Admin, not the entity's chat. Throws → the run logs FAILED (an announce failure only logs).
  * @param {(p:{ns:string, name:string}) => Promise<any>} [deps.placeChat]   boot's seeding of which connection holds an entity's chat, asked once per entity when a beat that SENDS into it (post:, agent:) is registered — so a scheduled send finds the holder a message arrival would have recorded
  * @param {(p:{ns:string, name:string, cwd:string, command:string, scriptPath?:string}) => Promise<any>} [deps.spawnBoxed]   a BEING-WRITTEN command beat's runner, injected by boot (createHeartbeatBoxRunner): refuses (rejects) unless the conversation runs boxed, else resolves the child of setup/sandbox-logon-launcher.ps1 running the command as the conversation's pool account. `scriptPath` marks a script_path: beat, refused when there is no sandbox credential for its textecute (every boxed beat is handed it when there is). The loader never spawns a being's command itself.
@@ -657,6 +675,7 @@ export function createHeartbeatLoader({
   procCwd = process.cwd(),
   io = {},
   onLog = () => {},
+  onFailed,
 } = {}) {
   const writeFile = io.writeFile ?? fsWriteFile;
   const mkdir = io.mkdir ?? fsMkdir;
@@ -667,8 +686,7 @@ export function createHeartbeatLoader({
   // procCwd (the checkout).
   const aliveCwd = egptHome;
   const readonlyPath = resolver.paths.heartbeats;
-  const ledgerPath = join(egptHome, 'state', 'heartbeats-daily.json');
-  const pausedPath = join(egptHome, 'state', 'heartbeats-paused.json');
+  const { ledger: ledgerPath, paused: pausedPath } = beatStateFiles(egptHome);
 
   let _entries = null;    // set by collect(), consumed by activate()
   let _registry = null;   // bound in wrapRegistry() — the real registry reload replaces entries on
@@ -782,6 +800,12 @@ export function createHeartbeatLoader({
   // launcher's child — the command running as the conversation's pool account, in its room. That
   // child is watched EXACTLY like one spawned here (same outcome line, same post:, same overlap
   // release); a refusal is a FAILED run carrying boot's reason. None of the operator's env reaches it.
+  // A failed run: its ONE outcome line, plus a report to the operator's log channel (onFailed, injected by boot).
+  function _failed(entry, el, reason) {
+    onLog(`${entry.name}: FAILED in ${el} — ${reason}`);
+    try { Promise.resolve(onFailed?.({ name: entry.name, reason: String(reason) })).catch(() => {}); } catch { /* best effort */ }
+  }
+
   function _spawnAction(entry, stats, startedMs, onSettle) {
     const { queueDepth = 0, oldestMs = 0 } = stats?.() ?? {};
     const childEnv = { ...env, EGPT_HOME: egptHome, EGPT_QUEUE_DEPTH: String(queueDepth), EGPT_QUEUE_OLDEST_MS: String(oldestMs) };
@@ -803,7 +827,8 @@ export function createHeartbeatLoader({
         }
       }
       const el = _elapsed(now() - startedMs);
-      onLog(failure ? `${entry.name}: FAILED in ${el} — ${failure}` : `${entry.name}: ok in ${el}${posted ? ` — ${posted}` : ''}`);
+      if (failure) _failed(entry, el, failure);
+      else onLog(`${entry.name}: ok in ${el}${posted ? ` — ${posted}` : ''}`);
       onSettle?.(!failure, String(failure ?? posted));
     };
     const watch = (child) => {
@@ -852,7 +877,7 @@ export function createHeartbeatLoader({
       onLog(`${entry.name}: ok in ${_elapsed(now() - startedMs)}${summary ? ` — ${summary}` : ''}`);
     } catch (e) {
       summary = String(e?.message ?? e);
-      onLog(`${entry.name}: FAILED in ${_elapsed(now() - startedMs)} — ${summary}`);
+      _failed(entry, _elapsed(now() - startedMs), summary);
     } finally {
       onSettle?.(ok, summary);
     }
@@ -1000,9 +1025,10 @@ export function createHeartbeatLoader({
     if (typeof placeChat !== 'function') return;
     for (const e of entries) {
       const a = e.action;
-      if (!_sendsToChat(a) || _placed.has(a.ns)) continue;
-      _placed.add(a.ns);
-      try { await placeChat({ ns: a.ns, name: e.name }); }
+      const key = `${a.ns}\0${a.to ?? ''}`;   // a `to:` chat is a room of its own to place
+      if (!_sendsToChat(a) || _placed.has(key)) continue;
+      _placed.add(key);
+      try { await placeChat({ ns: a.ns, name: e.name, to: a.to }); }
       catch (err) { onLog(`${e.name}: could not place its chat — ${err?.message ?? err}`); }
     }
   }
@@ -1153,5 +1179,15 @@ export function createHeartbeatLoader({
     return _beatView(e);
   }
 
-  return { collect, wrapRegistry, activate, reload, beats, pause, runNow };
+  // A conversation folder renamed (contacts.resolve): its ledger and pause rows follow, in the copies that are the authority.
+  async function rekey(fromNs, toNs) {
+    _ledger ??= await _readJson(ledgerPath, 'daily ledger');
+    _paused ??= await _readJson(pausedPath, 'paused beats');
+    const ledger = rekeyBeatRows(_ledger, fromNs, toNs, { later: true }), paused = rekeyBeatRows(_paused, fromNs, toNs);
+    if (Object.keys(ledger.before).length) await _writeLedger();
+    if (Object.keys(paused.before).length) await _writeJson(pausedPath, _paused, 'paused beats');
+    return { ledger, paused };
+  }
+
+  return { collect, wrapRegistry, activate, reload, beats, pause, runNow, rekey };
 }

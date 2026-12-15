@@ -103,6 +103,7 @@ import { createAppNotes, NOTE_ID_RE, MAX_NOTE_BYTES, outboxOf } from './app-note
 import { mirrorItemsOf, PHONE_KEY, PHONE_CHAT_ID } from './app-phone.mjs';
 import { createDoorMirror } from './app-door.mjs';
 import { reactionAction } from '../dispatch-line.mjs';
+import { mediaIndexFile } from '../room-core.mjs';
 
 export const APP_PREFIX = 'app:';
 export const isAppChatId = (id) => String(id ?? '').startsWith(APP_PREFIX);
@@ -215,6 +216,7 @@ export async function startAppBridge({
   bind = '127.0.0.1',
   port,
   stateDir = null,
+  msgIds = null,              // src/msg-id.mjs: the `#mmdd-hhmmss` display ids; null = platform ids shown
   devices,                    // createAppDevices (app-devices.mjs)
   node = () => ({}),          // () → { name, version }
   status = async () => ({}),  // () → GET /app/status's body, an operator's
@@ -321,7 +323,8 @@ export async function startAppBridge({
   // A door's panel: seeded from its conversation's transcript at start and when made, then each record of that file, in
   // order; its reads wait for them.
   const mirror = createDoorMirror({ panels, beingOf, operator, node, mimeOf, fileAt: (chat, path) => inChat(chat, path), timeZone, now,
-    mediaNames: async (chat) => { const dir = await folderOf(chat.chatId); return dir ? readdir(join(dir, 'media')).catch(() => []) : []; } });
+    mediaNames: async (chat) => { const dir = await folderOf(chat.chatId); return dir ? readdir(join(dir, 'media')).catch(() => []) : []; },
+    mediaIndex: async (chat) => { const dir = await folderOf(chat.chatId); return dir ? readFile(join(dir, 'media', mediaIndexFile()), 'utf8').catch(() => '') : ''; } });
   const inMirror = (chat, fn) => (chat.mirroring = (chat.mirroring ?? Promise.resolve()).then(fn).catch((e) => log(`${chat.chatId}: ${e?.message ?? e}`)));
   const openDoor = (chat) => inMirror(chat, async () => {
     const door = await doorNow(chat);
@@ -400,14 +403,14 @@ export async function startAppBridge({
       isSender: false, authorized: who.role === 'operator',
       atEStart: st.atEStart, atEAnywhere: st.atEAnywhere,
       replyToBot: !chat.dm, replyToBeing: chat.being, isReaction: false, isTranscriptFromVoice: false,
-      msgKey: m.id, msgTs: m.ts,
+      msgKey: m.id, displayId: msgIds?.assign(chat.chatId, m.id, m.ts) ?? null, msgTs: m.ts,
       ...(chat.dm ? { lineMode: 'mention-direct' } : {}),
     };
   };
   // A line that answers `target`, as a WhatsApp reply does: replyToId, and the being's when it is a being's message.
   const replyOf = (chat, target) => {
     const ofBeing = !chat.dm && target.from === 'being';
-    return { replyToId: target.id, ...(ofBeing ? { replyToBot: true, replyToBeing: target.being ?? chat.being } : {}) };
+    return { replyToId: target.id, replyToDisplayId: msgIds?.assign(chat.chatId, target.id, target.ts) ?? null, ...(ofBeing ? { replyToBot: true, replyToBeing: target.being ?? chat.being } : {}) };
   };
   // A guest's line now (0), or the seconds until one more fits (limbs.app.rate, per guest); the operator's: 0.
   const limits = { messages: posInt(rate?.messages, HTTP_DEFAULTS.rateMessages), ms: posInt(rate?.minutes, HTTP_DEFAULTS.rateMinutes) * 60_000, turns: posInt(rate?.turns_per_identity_per_hour, 0) };
@@ -584,7 +587,7 @@ export async function startAppBridge({
       const ofBeing = !chat.dm && m.from === 'being';
       const from = { ...lineOf(chat, who, '', m), isReaction: true, replyToBot: ofBeing, replyToBeing: ofBeing ? (m.being ?? chat.being) : null, msgKey: m.id, msgTs: now() };
       log(`reaction [${chat.chatId}] ${emoji} → #${m.id}`);
-      inOrder(chat, () => { deliver(reactionAction({ emoji, targetId: m.id, snippet: m.text }), from); });
+      inOrder(chat, () => { deliver(reactionAction({ emoji, targetId: msgIds?.assign(chat.chatId, m.id, m.ts) ?? m.id, snippet: m.text }), from); });
     }
     return json(res, 200, { message: view(m, chat) });
   }

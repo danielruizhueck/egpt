@@ -55,11 +55,13 @@ import { reapPort } from '../tools/reap-port.mjs';
 // re-implemented — a second probe here would be a second thing to get wrong about what a 401 means.
 import { probe as probeBeeperEndpoint } from '../tools/beeper-whoami.mjs';
 import { entityOfFolder } from './box-as.mjs';
-import { Room, CONVERSATIONS_ROOT, ROOMS_ROOT, AGENTS_ROOT, HEARTBEATS_DIR, CHAT_MEMBER_KINDS } from '../room-core.mjs';
+import { Room, CONVERSATIONS_ROOT, ROOMS_ROOT, AGENTS_ROOT, HEARTBEATS_DIR, CHAT_MEMBER_KINDS, setRoomNode, syncModeOf, nodeFile } from '../room-core.mjs';
+import { reconcileRoomFiles } from '../room-files-reconcile.mjs';
 import { loadAdapterModule } from '../adapters/registry.mjs';
 import {
   CONV_YAML_PATH, readState as readConvState, writeState as writeConvState, slugDir, getContact, residentsOf, answersIn, resolveTarget, MSG_SKIP_SURFACES, conversationPathOf, LOBBY_SLUG, fixedSlugFor,
   aliasMouthInfo, setAliasMouthChat, mutateState, moveChatId, isForkEntry, aliasContact, getBeing, recentContacts, sanitizeSlug, statsSettled,
+  folderChatIds, FOLDER_MOVES_DIR,
 } from '../conversations-state.mjs';
 import { createStopGuard, STOP_FILE, stopFilePresent, writeStopFile, anyChannel, pauseNotice, normalizeLine } from '../stop-guard.mjs';
 import { createFloodBan } from '../flood-ban.mjs';
@@ -89,7 +91,7 @@ import { fanoutInbound } from './bridge-fanout.mjs';
 // THE routing table's own two readings (operator 2026-08-31): which chats are TRANSIT (a
 // relay_channel, so not a conversation at all) and whether a frame was committed by ANOTHER
 // node's spine. Both derive from the SAME agents block / node identity every other gate reads.
-import { fromOtherNode, isRelayChannelChat, ownNodeNamesOf } from './node-names.mjs';
+import { fromOtherNode, isRelayChannelChat, ownNodeNamesOf, knownNodeNames } from './node-names.mjs';
 import { createIngest, lifecycleExit, lifecycleForce, isShellConnectMarker, toLine, createIngestAsks, INGEST_ASK, INGEST_EXPIRED, mentionAsk, mentionExpired, mentionQuote, askTtlMs, minutesLeft, withCountdown, withDeadline, answerOf } from './ingest.mjs';
 import { savedEntry, withMediaLines } from '../bridges/limb-intake.mjs';
 import { MIME_BY_EXT, mediaKind } from '../media-kind.mjs';
@@ -99,6 +101,7 @@ import { createLoginLimb } from './login.mjs';
 import { readChromeCredential } from '../tools/chrome-creds.mjs';
 import { createBeingLink, readRemoteBeings } from './being-link.mjs';
 import { createReplyActions, confinedFile } from './reply-actions.mjs';
+import { createMsgIdMap } from '../msg-id.mjs';
 import { createEmail } from './email.mjs';
 import { createBookLimb } from './book.mjs';
 import { createAdvice } from './advice.mjs';
@@ -137,6 +140,7 @@ import { isBrainFailureResult } from '../brain-errors.mjs';
 import { createBrowserScreens } from '../tools/browser-screens.mjs';
 import { createScreenTunnel } from '../tools/screen-tunnel.mjs';
 import { createFrontDoor, frontDoorOf, upstreamOf } from '../tools/front-door.mjs';
+import { createSyncthing, sharedChats } from '../tools/syncthing.mjs';
 import { logLine, languagePack, fill } from '../tools/template.mjs';
 
 // STRAY WHISPER-SERVER REAP (operator 2026-07-10): dropping `local` from a
@@ -705,7 +709,11 @@ export function chatIdForEntity(state, ns) {
     return { surface, chatId: jid };
   }
   if (fixedSlugFor(surface, slug) === slug) return { surface, chatId: slug };
-  return null;
+  // a folder no entry names (renamed underneath, e.g. by sync): the chat its transcript names
+  let ids = { own: null, others: [] };
+  try { ids = folderChatIds(slugDir(surface, slug)); } catch { /* an unsafe surface */ }
+  const hit = [ids.own, ...ids.others].map((id) => id && getContact(state, surface, id)).find(Boolean);
+  return hit ? { surface, chatId: hit.jid } : null;
 }
 
 // A HEARTBEAT COMMAND A BEING WROTE RUNS BOXED OR NOT AT ALL (operator 2026-09-27: "a heartbeat of a
@@ -737,7 +745,7 @@ export async function boxedConversationFor(state, ns, sandboxedOf) {
 // conversation's folder, in that folder, with the node's read mounts (sandbox-cli-session.mjs
 // spawnBoxedCommand — the launch a boxed turn makes, a bash where the CLI would be). A command too long
 // for the launcher's 1024-character command line is written beside the beat, as
-// heartbeats/<name>.command.sh, and run from there. The loader treats the child like any other.
+// heartbeats/<name>.command.sh (sync on: <name>.<node>.command.sh), and run from there. The loader treats the child like any other.
 // EVERY boxed beat is handed sandbox_oauth_token exactly as a boxed turn is (brainpool.mjs
 // sandboxOauthTokenOf — the one reading of it), when config.yaml has one — operator 2026-09-28: "a
 // sandboxed being is running claude from sandbox credentials and thus executes any command with those
@@ -754,7 +762,7 @@ export function createHeartbeatBoxRunner({ loadState, sandboxedOf, getConfig, sp
     if (scriptPath && !sandboxOauthToken) throw new Error('refused — a script_path: beat runs textecute\'s own Claude session in the box, and config.yaml\'s `sandbox_oauth_token` is unset or blank: it is the only credential a boxed session ever gets (see sandbox-cli-session.mjs, OAUTH_REMEDY)');
     return spawnBoxedCommand({
       targetFolder: cwd, command,
-      commandFile: join(HEARTBEATS_DIR, `${name.slice(ns.length + 1)}.command.sh`),
+      commandFile: join(HEARTBEATS_DIR, nodeFile(name.slice(ns.length + 1), 'command.sh')),
       readMounts: globalReadPathsOf(getConfig()?.global_read_paths, say),
       sandboxOauthToken, spawn, platform, gitBashCandidates, onLog: say,
       beingLink: beingLink?.forBeing({ being: name, surface, slug: ns.slice(surface.length + 1), boxed: true }),
@@ -1192,6 +1200,8 @@ export async function boot({
   createFrontDoor: createFrontDoorFn = createFrontDoor,   // limbs.app.front_door's Caddy; tests inject a fake so nothing is fetched or spawned
 
   ingest = true,                      // watch EGPT_HOME/state/ingest for /restart, /upgrade, /rewind (tests pass false)
+  reconcileRooms = ingest ? reconcileRoomFiles : null,   // room file names follow the sync switch (src/room-files-reconcile.mjs); real node only unless a test injects it
+  createSyncthing: createSyncthingFn = ingest ? createSyncthing : null,   // config sync's Syncthing (src/tools/syncthing.mjs); real node only unless a test injects it
   exit = (code) => process.exit(code),// how a lifecycle command leaves (the daemon respawns on 42/43/44)
   setInterval: setIntervalFn = globalThis.setInterval,       // the spine tick-timer seam; injected so a test can observe the effective cadence
   clearInterval: clearIntervalFn = globalThis.clearInterval,
@@ -1319,6 +1329,15 @@ export async function boot({
   const agents = () => cfg.agents ?? {};
   for (const line of configWarnings(cfg)) log.line?.(`[boot] ${line}`);
   const node_name = String(cfg.node_name ?? '').trim();   // asserted non-empty: the structural node signature
+  // THE SYNC SWITCH (operator 2026-12-13): off unless sync.enabled and node_name is a valid sync.nodes key; it says
+  // why when it stays off. Before any room I/O, room files are renamed when the mode changed (state/room-files-mode.json).
+  const syncMode = syncModeOf(cfg);
+  setRoomNode(node_name, transcriptTimeZone, { sync: syncMode.on });
+  if (syncMode.why) log.line?.(`[sync] stays off: ${syncMode.why}`);
+  if (reconcileRooms) {
+    try { reconcileRooms({ egptHome: EGPT_HOME, node: node_name, sync: syncMode.on, known: knownNodeNames(cfg), timeZone: transcriptTimeZone, log: (m) => log.line?.(`[room-files] ${m}`) }); }
+    catch (e) { log.line?.(`[room-files] ${e?.message ?? e}`); }
+  }
 
   // A being's body_emoji + display label, resolved purely from the agents registry BY KEY
   // (the being IS the key now — no e/egpt special case). body_emoji falls back to the dog;
@@ -1462,7 +1481,8 @@ export async function boot({
   // here, before the loader, because the loader's collect() drives its scan.
   const configResolver = createConfigResolver({
     getConfig, loadRegistry: _loadState, listEntityDirs, readEntityConfig,
-    readEntityBeats: readHeartbeatFiles,   // <entity>/heartbeats/*.yaml — a being's own beats, run boxed or not at all
+    // <entity>/heartbeats/*.yaml — a being's own beats, run boxed or not at all; <name>.<node>.yaml only on <node>
+    readEntityBeats: (dir, o) => readHeartbeatFiles(dir, { ...o, own: ownNodeNamesOf(getConfig()), known: knownNodeNames(getConfig()) }),
     // An injected registry is not on disk, so its changes have no stat: walk every time.
     stamp: (loadState || writeState) ? null : () => configInputsStamp({ files: [CONV_YAML_PATH, roomsFilePath(), agentsFilePath()] }),
     egptHome: EGPT_HOME, io: { writeFile, mkdir },
@@ -1474,6 +1494,14 @@ export async function boot({
   // through here, so the pushedName refresh + rename self-heal (move the slug dir
   // old→new + write renames.log) run for KNOWN chats too, not just new ones.
   const contacts = createContacts({ loadState: _loadState, writeState: _writeState, io, onLog: (m) => log.line?.(`[contacts] ${m}`),
+    movesDir: FOLDER_MOVES_DIR, rekeyBeats: (from, to) => heartbeatLoader.rekey(from, to),
+    // two chats found in one folder: once to admin_channel, like sync_refused
+    onMixedFolder: ({ surface, slug, chatId, other }) => {
+      const line = logMsg('folder_mixed', { folder: `${surface}/${slug}`, chat: chatId, other });
+      if (line) Promise.resolve().then(() => noticeToChannel({ configKey: 'admin_channel', text: line, what: 'sync', tag: 'contacts' })).catch((e) => log.line?.(`[contacts] ${e?.message ?? e}`));
+    },
+    // a turn in flight or queued, or background work, keeps the folder: never evicted mid-turn
+    warm: { keyOf: (being, ev) => brain.warmKey(being, ev), busy: (key) => pool.pending(key) > 0 || pool.background(key).length > 0, evict: (being, ev) => brain.evict(being, ev) },
     // a chatbox's unique_title (its config block): a chat_title another chat holds refuses a new chat instead of suffixing it
     uniqueTitleOf: (surface, chatId) => surface === 'http' && chatboxesOf(getConfig())[httpClientOf(chatId)]?.unique_title === true });
 
@@ -2237,7 +2265,9 @@ export async function boot({
       return r;
     },
   });
+  const msgIds = createMsgIdMap({ file: join(EGPT_HOME, 'state', 'msg-ids.jsonl'), timeZone: transcriptTimeZone, onLog: (m) => log.line?.(`[bridge] ${m}`) });
   const sharedBridgeOpts = {
+    msgIds,
     floodBan: floodBanForBridge,
     userName: cfg.whatsapp?.user_name ?? cfg.user_name ?? null,
     // Per-surface authorization (operator 2026-07-02): ids are per-surface
@@ -2725,6 +2755,14 @@ ${more}`, 'utf8');
     ? createFrontDoorFn({ egptHome: EGPT_HOME, ...frontDoorCfg, upstream: upstreamOf(appBlock.bind, appBlock.port), log: (m) => log.line?.(`[caddy] ${m}`) })
     : null;
   frontDoor?.start().catch((e) => log.line?.(`[caddy] not started: ${e?.message ?? e}`));
+  // config sync: a Syncthing shares the conversation folders while sync is on and sync.chats names one. Not awaited: a first start fetches it.
+  const syncChats = sharedChats(cfg.sync?.chats);
+  const syncShares = syncChats === null || syncChats.length > 0;
+  if (syncMode.on && !syncShares) log.line?.('[sync] Syncthing not started: sync.chats lists no chat');
+  const syncthing = syncMode.on && syncShares && createSyncthingFn
+    ? createSyncthingFn({ egptHome: EGPT_HOME, root: CONVERSATIONS_ROOT, node: node_name, nodes: cfg.sync.nodes, addresses: cfg.sync.addresses, chats: cfg.sync.chats, log: (m) => log.line?.(`[sync] ${m}`) })
+    : null;
+  syncthing?.start().catch((e) => log.line?.(`[sync] Syncthing not started: ${e?.message ?? e}`));
   // /<handle> secret: with limbs.http.public_url the http limb serves the page; else a cloudflared quick tunnel (the browser
   // screens' tools/screen-tunnel.mjs, its own state dir) to THE DOOR, a loopback listener that serves nothing but /secret/…
   const secretLog = (m) => log.line?.(`[secrets] ${m}`);
@@ -4065,7 +4103,7 @@ ${more}`, 'utf8');
     if (r == null) return { outcome: 'not-supported', detail: `this chat's bridge cannot change a group's ${a.what} (Telegram groups only)` };
     return r.ok ? { outcome: 'set' } : { outcome: 'failed', detail: r.reason };
   };
-  const actions = createReplyActions({ bridge, bridgeOf: rawBridgeOf, peerMouth, onReacted: (r) => appReacted(r), bodyEmojiOf, labelOf, resolveConvDir, askAdvice: (a) => advice.ask(a), limbs: { ban: banLimb.ban, book: bookLimb.book, email: mail.email, group: groupLimb, msg: (a, ev, being) => msgLimb(a, ev, being) }, actionsOf: (being) => getConfig()?.agents?.[being]?.actions, handlesOf: (being) => { const agent = getConfig()?.agents?.[being]; return agent && typeof agent === 'object' ? [...wakeTokens(being, agent), String(being).toLowerCase()] : null; }, wake: async (r) => { if (spineLate) await placeChat(r.chatId, `[wake] ${r.being}`); return spineLate?.wakeOnBackground(r); }, onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }), ffmpegCommand: tx.cliCfg.ffmpeg_command, onLog: (m) => log.line?.(`[actions] ${m}`) });
+  const actions = createReplyActions({ bridge, bridgeOf: rawBridgeOf, resolveMsgId: (chatId, id) => msgIds.resolve(chatId, id), peerMouth, onReacted: (r) => appReacted(r), bodyEmojiOf, labelOf, resolveConvDir, askAdvice: (a) => advice.ask(a), limbs: { ban: banLimb.ban, book: bookLimb.book, email: mail.email, group: groupLimb, msg: (a, ev, being) => msgLimb(a, ev, being) }, actionsOf: (being) => getConfig()?.agents?.[being]?.actions, handlesOf: (being) => { const agent = getConfig()?.agents?.[being]; return agent && typeof agent === 'object' ? [...wakeTokens(being, agent), String(being).toLowerCase()] : null; }, wake: async (r) => { if (spineLate) await placeChat(r.chatId, `[wake] ${r.being}`); return spineLate?.wakeOnBackground(r); }, onUndeliverable: ({ being, chatId, what, reason }) => reportUndelivered({ what, chatId, being, why: reason }), ffmpegCommand: tx.cliCfg.ffmpeg_command, onLog: (m) => log.line?.(`[actions] ${m}`) });
 
   // Heartbeats are DECLARATIVE now (operator 2026-07-01): the loader collects
   // them from the node config.heartbeats block + every conversation/room entity's
@@ -4245,10 +4283,14 @@ ${more}`, 'utf8');
     }
     log.line?.(`${what}: NO CONNECTION HOLDS ${chatId} — asked ${[...connectionOfBridge.values()].map((c) => `'${c}'`).join(', ')}; its sends will fail until the chat is reachable`);
   };
-  const placeHeartbeatChat = async ({ ns, name }) => {
+  const placeHeartbeatChat = async ({ ns, name, to }) => {
     if (connectionOfBridge.size < 2) return;
-    const target = chatIdForEntity(await _loadState(), ns);
-    if (target) await placeChat(target.chatId, `[heartbeat] ${name}`);
+    const state = await _loadState();
+    const own = chatIdForEntity(state, ns);
+    if (!to) { if (own) await placeChat(own.chatId, `[heartbeat] ${name}`); return; }
+    // A `to:` beat says everything in the TARGET (a /split, a /join room …), whose id no arrival has recorded.
+    const hit = own ? resolveTarget(state, to, own.surface, { skip: MSG_SKIP_SURFACES }) : null;
+    if (hit && !hit.error) await placeChat(hit.jid, `[heartbeat] ${name} to ${hit.name}`);
   };
 
   // closed_chats: the notice at boot and on every live swap, the reminder from spine classify.
@@ -4279,6 +4321,7 @@ ${more}`, 'utf8');
     spawn: spawnFn, env: process.env, egptHome: EGPT_HOME, procCwd: process.cwd(),
     io: { writeFile, mkdir, readFile },   // readFile: an `agent:` beat reads its own *.x.md fresh on each run
     onLog: (m) => log.line?.(`[heartbeat] ${m}`),
+    onFailed: ({ name, reason }) => logToGroup(`⚠️ ${getConfig()?.node_name ?? '?'} · beat ${name} failed — ${reason.split('\n')[0].trim().slice(0, 120)}`),
   });
 
   // Hand the loader the real registry the spine ticks, so its reload() (called via
@@ -4545,6 +4588,11 @@ ${more}`, 'utf8');
     // follow-up line to the same chat(s), after the line above — which never waits for the fetch.
     .then(async (chatId) => { const ask = await egptUpdate?.askOnBoot(); if (ask) await sayLifecycle(chatId, ask); })
     .catch((e) => log.line?.(`[announce] ${e?.message ?? e}`));
+  // The sync switch stayed off (syncModeOf, above): why, once, to the admin chat.
+  if (syncMode.why) {
+    const line = logMsg('sync_refused', { why: syncMode.why });
+    if (line) Promise.resolve().then(() => noticeToChannel({ configKey: 'admin_channel', text: line, what: 'sync', tag: 'sync' })).catch((e) => log.line?.(`[sync] ${e?.message ?? e}`));
+  }
 
   // ONCE AT BOOT — the second of the drain's two moments (the other is after every turn). What a
   // being handed out while the spine was down would otherwise sit in its outbox until it happened
@@ -4866,6 +4914,7 @@ ${more}`, 'utf8');
       for (const w of peerLiveness.values()) w.stop();   // stop probing the peer spines
       lagProbe.stop();
       frontDoor?.stop();
+      syncthing?.stop();
       spine.stop();
       return Promise.all([background?.flush(), statsSettled()]);   // the last state/background.json and state/stats writes: await them before removing the profile
     },

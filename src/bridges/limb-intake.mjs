@@ -13,6 +13,7 @@ import { MEDIA_LINE } from '../media-kind.mjs';
 import { sha256Hex } from '../tools/decode-once.mjs';
 import { cleanForSpeech } from '../speech-clean.mjs';
 import { relMediaPath } from '../media-path.mjs';
+import { transcriptFile } from '../room-core.mjs';
 
 // 🎧 THE LISTENING ACK (operator 2026-09-15: "put a reaction on voice message when listening, then
 // remove reaction when done"). Transcription runs HERE, in the bridge, before the spine ever sees
@@ -185,7 +186,7 @@ export async function startVoiceNote({
  * Telegram: the reply's inlined copy). `send` returns { confirmedId } (a value or a promise).
  */
 export async function readBack({
-  text, replyToId, ownerSent, replyWake, readTranscript, chatId, title, network, msgId,
+  text, replyToId, replyToDisplayId = null, ownerSent, replyWake, readTranscript, chatId, title, network, msgId,
   quoted = () => null, send, sendMedia, editMessage, synthesize = null, voice = null, onLog = () => {},
 }) {
   const bareReply = (text || '').trim().toLowerCase();
@@ -195,12 +196,12 @@ export async function readBack({
   const isReplyWakeWord = (w) => bareReply === `@${String(w).toLowerCase()}` || bareReply === String(w).toLowerCase();
   if (!(replyToId && ownerSent() && replyWake.some(isReplyWakeWord))) return { text };
   const doc = await readTranscript(chatId, { chatName: title, network });
-  const t = transcriptionForNoteId(doc, replyToId);
+  const t = transcriptionForNoteId(doc, [replyToDisplayId, replyToId]);
   if (t) {
     const sent = await send(chatId, `${ECHO_MARKER} ${t}`, { replyToMessageID: replyToId });
     const confirmedId = sent ? await sent.confirmedId : null;
     if (confirmedId) {
-      onLog(`👂 transcript sent [${title}] ↩${replyToId} (reused from transcript.md; trigger #${msgId} untouched)`);
+      onLog(`👂 transcript sent [${title}] ↩${replyToId} (reused from ${transcriptFile()}; trigger #${msgId} untouched)`);
       return { done: true };   // substitution replaces the @e→E routing for this message
     }
     onLog(`👂 transcript send FAILED to confirm [${title}] #${msgId} ↩${replyToId} — falling through to @e→E`);
@@ -212,7 +213,7 @@ export async function readBack({
   // '🔊 reading…' ack (OUR OWN message) replies to the quoted text first and is EDITED, never deleted
   // (operator 2026-10-27): to '🔊' once the audio lands below it, or to say it could not be read.
   // E's own lines carry no id in transcript.md (record-first), so `quoted()` supplies their text.
-  const quotedText = bodyForMessageId(doc, replyToId) ?? quoted() ?? null;
+  const quotedText = bodyForMessageId(doc, [replyToDisplayId, replyToId]) ?? quoted() ?? null;
   if (quotedText && _MEDIA_MARK.test(quotedText)) {
     // A MEDIA-ANNOUNCEMENT line, not prose: never synthesized. The bare token becomes a vision
     // instruction and falls through to a normal turn. THE TOKEN IS KEPT AT THE HEAD (operator
